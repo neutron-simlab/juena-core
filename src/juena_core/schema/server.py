@@ -11,6 +11,7 @@ from typing_extensions import NotRequired, TypedDict
 from juena_core.schema.llm_models import Provider
 
 __all__ = [
+    "ThinkingLevel",
     "UserInput",
     "StreamInput",
     "ToolCall",
@@ -19,6 +20,11 @@ __all__ = [
     "CreateChatInput",
     "UpdateChatInput",
 ]
+
+
+#: How hard the agent works on one answer. The application defines what each
+#: level means; omitting it keeps the agent's behaviour without levels.
+ThinkingLevel = Literal["balanced", "deep"]
 
 
 class UserInput(BaseModel):
@@ -43,6 +49,11 @@ class UserInput(BaseModel):
         description="Provider-specific LLM model name.",
         default=None,
         examples=["gpt-4o-mini", "GPT-OSS-120b"],
+    )
+    level: ThinkingLevel | None = Field(
+        description="Thinking level for this turn. Omitted means no level.",
+        default=None,
+        examples=["balanced", "deep"],
     )
 
 

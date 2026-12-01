@@ -156,6 +156,8 @@ async def get_pending_interrupt(
     agent: CompiledStateGraph,
     config: dict[str, Any],
     interrupt_id: str,
+    *,
+    snapshot: Any = None,
 ) -> Interrupt:
     """Find one pending interrupt on this thread by id.
 
@@ -166,6 +168,8 @@ async def get_pending_interrupt(
         agent: The compiled graph.
         config: The run's config, naming the thread.
         interrupt_id: The id the reply names.
+        snapshot: The thread's state, when the caller has already read it.
+            None reads it.
 
     Returns:
         The pending interrupt.
@@ -174,7 +178,8 @@ async def get_pending_interrupt(
         ResumeError: No pending interrupt has that id.
     """
 
-    snapshot = await agent.aget_state(config=config)
+    if snapshot is None:
+        snapshot = await agent.aget_state(config=config)
     for interrupt in _pending_interrupts(snapshot):
         if interrupt.id == interrupt_id:
             return interrupt
@@ -216,6 +221,7 @@ async def build_resume_command(
     config: dict[str, Any],
     user_id: str,
     payload: Any,
+    snapshot: Any = None,
 ) -> Command:
     """Validate one pending interrupt reply and build its resume command.
 
@@ -224,6 +230,8 @@ async def build_resume_command(
         config: The run's config, naming the thread.
         user_id: The caller's id.
         payload: The validated reply; its ``kind`` picks the registered kind.
+        snapshot: The thread's state, when the caller has already read it.
+            None reads it.
 
     Returns:
         The ``Command`` that resumes the graph.
@@ -238,7 +246,7 @@ async def build_resume_command(
     if registered is None:
         raise ResumeError(f"No interrupt kind is registered for {kind!r}")
 
-    interrupt = await get_pending_interrupt(agent, config, payload.interrupt_id)
+    interrupt = await get_pending_interrupt(agent, config, payload.interrupt_id, snapshot=snapshot)
     if classify_interrupt(interrupt) != registered.kind:
         raise ResumeError(f"This interrupt is not a pending {registered.kind}")
     return registered.resume(interrupt=interrupt, user_id=user_id, payload=payload)

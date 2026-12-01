@@ -75,6 +75,7 @@ def test_supervisor_stack_has_one_exact_extra_splice_point() -> None:
     )
 
     assert _names(stack) == [
+        "TurnLevelMiddleware",
         "RepeatedToolCallMiddleware",
         "FilesystemMiddleware",
         "MemoryMiddleware",

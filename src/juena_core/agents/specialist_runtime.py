@@ -38,6 +38,7 @@ from juena_core.agents.backends import (
 from juena_core.agents.delegation import AttachUserMessageMiddleware, with_delegation_boundary
 from juena_core.agents.loop_guard import RepeatedToolCallMiddleware
 from juena_core.agents.steering import SteeringMiddleware
+from juena_core.agents.thinking_level import Level, LevelBudgetMiddleware, TurnLevelMiddleware
 from juena_core.agents.specialist_outcome import (
     ReportWhenToolsRunOutMiddleware,
     SpecialistOutcomeMiddleware,
@@ -348,6 +349,7 @@ def build_specialist_middleware(
     execution_middleware: Sequence[Any] = (),
     interrupt_on: dict[str, Any] | None = None,
     unattended: bool = False,
+    levels: Mapping[str, Level] | None = None,
 ) -> list[Any]:
     """Build the common specialist stack while keeping agent choices local.
 
@@ -386,6 +388,9 @@ def build_specialist_middleware(
         interrupt_on: Which tool calls need the user's approval; requires
             ``execution_middleware``.
         unattended: Whether the run is a background job with nobody to ask.
+        levels: The application's thinking levels. When the run's context
+            names one, its strategy and per-delegation tool budget apply. None
+            leaves the stack without levels.
 
     Returns:
         The middleware, outermost first.
@@ -441,7 +446,10 @@ def build_specialist_middleware(
         [
             create_summarization_middleware(summarizer_model, backend),
             PatchToolCallsMiddleware(),
-            ReportWhenToolsRunOutMiddleware(tool_call_limit),
+            # Before the static limiters: `after_model` hooks run in reverse,
+            # so the level decision sees the calls they already refused.
+            *([LevelBudgetMiddleware(levels)] if levels else []),
+            ReportWhenToolsRunOutMiddleware(tool_call_limit, levels),
             *resilience_middleware(
                 fallback_models,
                 model_call_limit=None,
@@ -514,6 +522,8 @@ def build_supervisor_middleware(
         )
 
     return [
+        # Records the turn's thinking level, which a resume reads back.
+        TurnLevelMiddleware(),
         RepeatedToolCallMiddleware(),
         FilesystemMiddleware(
             backend=backend,

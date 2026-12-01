@@ -68,3 +68,43 @@ def test_controller_reports_http_failure_and_can_start_a_fresh_reader(monkeypatc
         assert len(chunks) == 1 and chunks[0]["type"] == "error"
         assert "404" in controller.error or "Not Found" in controller.error
     controller.close()
+
+
+def test_a_new_message_sends_the_selected_level_and_a_resume_sends_none(monkeypatch) -> None:
+    """The level belongs to the turn: the server recovers it on resume, so a
+    sidebar change while a turn is paused cannot alter it."""
+    from types import SimpleNamespace
+
+    from juena_core.ui import run_stream
+
+    sent: dict = {}
+
+    class Client:
+        def astream(self, *args, **kwargs):
+            sent["new"] = kwargs
+            return iter(())
+
+        def aresume_stream(self, **kwargs):
+            sent["resume"] = kwargs
+            return iter(())
+
+    class State(dict):
+        __getattr__ = dict.__getitem__
+        __setattr__ = dict.__setitem__
+
+    class Controller:
+        view = SimpleNamespace(steps=[], started=0.0)
+
+        def start(self, *args, **kwargs):
+            pass
+
+    state = State(client=Client(), selected_model="m", selected_provider="blablador", thread_id="t", selected_level="deep")
+    monkeypatch.setattr(run_stream, "st", SimpleNamespace(session_state=state, rerun=lambda: None))
+    monkeypatch.setattr(run_stream, "get_stream_controller", Controller)
+
+    run_stream.start_response("hello")
+    state.selected_level = "balanced"
+    run_stream.start_resume({"interrupt_id": "i-1"}, kind="clarification", answer="yes")
+
+    assert sent["new"] == {"level": "deep"}
+    assert "level" not in sent["resume"]

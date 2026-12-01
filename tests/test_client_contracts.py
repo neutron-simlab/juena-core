@@ -470,3 +470,39 @@ def test_missing_or_deleted_chat_loads_as_absent(client, monkeypatch, status):
         {"detail": {"code": "conversation_deleted", "message": "Start a new chat"}}, status_code=status,
     ))
     assert client.get_chat("retired-thread") is None
+
+
+async def _requests_sent_by_astream(client: BaseAgentClient, monkeypatch, *args: Any, **kwargs: Any) -> list[tuple[str, dict[str, Any]]]:
+    sent: list[tuple[str, dict[str, Any]]] = []
+
+    async def aiter_stream(url: str, **request: Any):
+        sent.append((url, request))
+        yield ChatMessage(type="ai", content="ok")
+
+    monkeypatch.setattr(client, "_aiter_stream", aiter_stream)
+    assert [chunk async for chunk in client.astream(*args, **kwargs)] == [ChatMessage(type="ai", content="ok")]
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_astream_sends_the_level_as_json_and_as_a_form_field(
+    client: BaseAgentClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The UI's send path: positional arguments keep their places and the
+    level is a keyword, sent with or without files."""
+    attachment = SimpleNamespace(name="input.dat", type="text/plain", getvalue=lambda: b"1 2 3\n")
+
+    [(url, request)] = await _requests_sent_by_astream(
+        client, monkeypatch, "simulate", "gpt-5-mini", "openai", "thread-1", None, level="deep"
+    )
+    assert url == "http://api.invalid/advanced_mode/stream"
+    assert request["json"]["level"] == "deep"
+
+    [(url, request)] = await _requests_sent_by_astream(
+        client, monkeypatch, "simulate", "gpt-5-mini", "openai", "thread-1", [attachment], level="deep"
+    )
+    assert url == "http://api.invalid/advanced_mode/stream_with_files"
+    assert request["data"]["level"] == "deep"
+
+    [(_, request)] = await _requests_sent_by_astream(client, monkeypatch, "simulate", thread_id="thread-1")
+    assert "level" not in request["json"]

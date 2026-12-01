@@ -197,6 +197,7 @@ def start_response(message, *, attachments=None):
         st.session_state.selected_provider,
         st.session_state.thread_id,
         attachments,
+        level=st.session_state.get("selected_level"),
     )
     controller.start(st.session_state.thread_id, chunks)
     st.rerun()

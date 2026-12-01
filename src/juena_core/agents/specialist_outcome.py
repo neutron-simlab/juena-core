@@ -17,13 +17,14 @@ from langchain.agents.middleware import (
 )
 from langchain.agents.middleware.types import PrivateStateAttr
 from deepagents.backends.utils import create_file_data
-from langchain_core.messages import AIMessage, HumanMessage, merge_content
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage, merge_content
 
 from juena_core.agents.backends import FINDINGS_PREFIX
 from juena_core.artifacts import (
     ARTIFACT_MESSAGE_KEY,
     get_artifact_store,
 )
+from juena_core.agents.thinking_level import LEVEL_SPENT_KEY, Level, level_for
 from juena_core.runtime_context import _context_value
 from juena_core.schema.agents import ResultArtifactEvidence, SpecialistReport
 from juena_core.schema.interrupts import ExecutionEvidence
@@ -247,11 +248,20 @@ def _research_tool_calls(messages: list[Any]) -> list[dict[str, Any]]:
     ]
 
 
-def _wrote_findings(calls: list[dict[str, Any]]) -> bool:
+def _wrote_findings(messages: list[Any]) -> bool:
+    """Whether a findings write or edit succeeded, not merely was requested.
+
+    A call refused by a tool budget, or rejected by the backend, is answered
+    with an error; its report still needs the server's copy.
+    """
+    succeeded = {
+        m.tool_call_id for m in messages if isinstance(m, ToolMessage) and m.status != "error"
+    }
     return any(
         call["name"] in ("write_file", "edit_file")
         and str(call["args"].get("file_path", "")).startswith(FINDINGS_PREFIX)
-        for call in calls
+        and call["id"] in succeeded
+        for call in _research_tool_calls(messages)
     )
 
 
@@ -497,7 +507,7 @@ class SpecialistOutcomeMiddleware(AgentMiddleware[SpecialistOutcomeState]):
             report is None
             or not isinstance(files, Mapping)
             or len(calls) < SAVED_REPORT_MIN_TOOL_CALLS
-            or _wrote_findings(calls)
+            or _wrote_findings(messages)
         ):
             return {}
         objective = next(
@@ -685,19 +695,31 @@ class ReportWhenToolsRunOutMiddleware(AgentMiddleware):
 
     REPORT_RESERVE = 10
 
-    def __init__(self, tool_call_limit: int) -> None:
+    def __init__(
+        self, tool_call_limit: int, levels: Mapping[str, Level] | None = None
+    ) -> None:
         """Initialize the middleware.
 
         Args:
             tool_call_limit: The run's tool-call budget, the same number given to
                 ``ToolCallLimitMiddleware``.
+            levels: The application's thinking levels. When the run's context
+                names one, its budget, counted as ``LevelBudgetMiddleware``
+                counts it, forces the report as well.
         """
         super().__init__()
         self.tool_call_limit = tool_call_limit
+        self.levels = levels
+
+    def _spent(self, request: ModelRequest) -> bool:
+        state = request.state
+        if state.get("run_tool_call_count", {}).get("__all__", 0) >= self.tool_call_limit - self.REPORT_RESERVE:
+            return True
+        level = level_for(request.runtime, self.levels)
+        return level is not None and state.get(LEVEL_SPENT_KEY, 0) >= level.tool_budget - self.REPORT_RESERVE
 
     def _report_only(self, request: ModelRequest) -> ModelRequest:
-        spent = request.state.get("run_tool_call_count", {}).get("__all__", 0)
-        if spent < self.tool_call_limit - self.REPORT_RESERVE:
+        if not self._spent(request):
             return request
         return request.override(
             tools=[],
