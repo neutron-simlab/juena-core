@@ -44,6 +44,9 @@ class RuntimeModelContext:
         control: Handle for steering and stopping the live run, if any. It
             exists only while the run executes: runtime context is never
             checkpointed.
+        level: The thinking level the turn was sent with, or ``None`` for
+            none. A resume carries the level the turn started with, read back
+            from the checkpoint, never the one the client has selected now.
     """
 
     provider: str
@@ -52,6 +55,7 @@ class RuntimeModelContext:
     user_id: str | None = None
     run_id: str | None = None
     control: Any = None
+    level: str | None = None
 
 
 def _provider_model_from_context(context: Any) -> tuple[str | None, str | None]:

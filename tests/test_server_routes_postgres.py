@@ -128,6 +128,9 @@ def client(monkeypatch, user_id, request, tmp_path):
             graph.add_edge("noop", END)
             return object(), graph.compile(checkpointer=get_checkpointer())
         registry_module.register_agent_factory(SIMULATOR, binary_factory, set_as_default=True)
+    if getattr(request, "param", None) == "levels":
+        _SEEN_LEVELS.clear()
+        registry_module.register_agent_factory(SIMULATOR, _level_agent_factory, set_as_default=True)
     app = create_app(principal=local_principal(user_id=user_id), title="test-app", filesystem=filesystem, upload_policy=upload_policy)
     with TestClient(app) as running:
         yield running
@@ -647,3 +650,108 @@ def test_create_waits_for_deletion_then_rechecks_tombstone(client, user_id):
             files.store.delete(files.workspace_id, files.tenant_id)
         assert create.result(timeout=5).status_code == 410
     assert all(chat["thread_id"] != thread_id for chat in client.get("/chats").json())
+
+
+# --------------------------------------------------------------------------
+# Thinking levels: the turn owns its level
+# --------------------------------------------------------------------------
+
+#: The level each model call of the level agent saw, in order.
+_SEEN_LEVELS: list[str | None] = []
+
+
+async def _level_agent_factory(provider: str, model: str):
+    """A supervisor-shaped agent that records the level every model call sees.
+
+    Each turn asks one question with ``ask_user``, then answers once resumed.
+    """
+
+    from deepagents.middleware.filesystem import FilesystemState
+    from langchain.agents import create_agent
+    from langchain.agents.middleware import AgentMiddleware
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+
+    from juena_core.agents.ask_user import build_ask_user_tool
+    from juena_core.agents.thinking_level import TurnLevelMiddleware
+    from juena_core.server.agent.runtime_model_middleware import RuntimeModelContext
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):  # noqa: ANN001, ANN003
+            return self
+
+    class SeeLevel(AgentMiddleware):
+        # The `files` channel, so an upload can be staged as on the real agent.
+        state_schema = FilesystemState
+
+        async def awrap_model_call(self, request, handler):  # noqa: ANN001
+            _SEEN_LEVELS.append(request.runtime.context.level)
+            return await handler(request)
+
+    ask = {"name": "ask_user", "args": {"question": "Which one?"}, "id": "ask-1"}
+    graph = create_agent(
+        Model(responses=[AIMessage("", tool_calls=[ask]), AIMessage("Done.")]),
+        tools=[build_ask_user_tool(SIMULATOR)],
+        middleware=[TurnLevelMiddleware(), SeeLevel()],
+        context_schema=RuntimeModelContext,
+        checkpointer=get_checkpointer(),
+    )
+    return object(), graph
+
+
+def _resume(client: TestClient, thread_id: str) -> None:
+    pending = client.get(f"/threads/{thread_id}/pending-interrupt").json()["clarification"]
+    response = client.post("/resume", json={
+        "kind": "clarification", "thread_id": thread_id,
+        "interrupt_id": pending["interrupt_id"], "answer": "the first",
+    })
+    assert response.status_code == 200, response.text
+    assert "Done." in response.text
+
+
+@pytest.mark.parametrize("client", ["levels"], indirect=True)
+def test_a_resume_runs_at_the_level_its_turn_started_with(client) -> None:
+    """The resume sends no level, as the UI's does: the server reads the
+    turn's own from the checkpoint. The next turn uses whatever it is sent."""
+    thread_id = _create_chat(client, SIMULATOR)
+    response = client.post("/stream", json={"thread_id": thread_id, "message": "go", "level": "deep"})
+    assert response.status_code == 200, response.text
+    assert "clarification_required" in response.text
+
+    _resume(client, thread_id)
+    response = client.post("/stream", json={"thread_id": thread_id, "message": "again"})
+    assert response.status_code == 200, response.text
+
+    assert _SEEN_LEVELS == ["deep", "deep", None]
+
+
+@pytest.mark.parametrize("client", ["levels"], indirect=True)
+def test_a_turn_with_an_upload_carries_its_level_through_staging_and_resume(client) -> None:
+    """The browser's upload path: a real multipart body with a file."""
+    thread_id = _create_chat(client, SIMULATOR)
+    response = client.post(
+        "/stream_with_files",
+        data={"thread_id": thread_id, "message": "go", "level": "balanced"},
+        files=[("attachments", ("curve.dat", b"0 1\n", "text/plain"))],
+    )
+    assert response.status_code == 200 and '"type": "error"' not in response.text, response.text
+    _resume(client, thread_id)
+
+    assert _SEEN_LEVELS == ["balanced", "balanced"]
+    history = client.get(f"/chats/{thread_id}").json()["messages"]
+    attached = next(m["custom_data"]["attachments"] for m in history if m.get("custom_data", {}).get("attachments"))
+    assert attached[0]["name"] == "curve.dat"
+
+
+@pytest.mark.parametrize("client", ["levels"], indirect=True)
+def test_an_unknown_level_is_refused_and_an_omitted_one_means_none(client) -> None:
+    thread_id = _create_chat(client, SIMULATOR)
+    assert client.post("/stream", json={"thread_id": thread_id, "message": "go", "level": "quick"}).status_code == 422
+    response = client.post("/stream_with_files", data={"thread_id": thread_id, "message": "go", "level": "quick"})
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Unsupported level: quick"
+    assert _SEEN_LEVELS == []
+
+    response = client.post("/stream_with_files", data={"thread_id": thread_id, "message": "go", "level": " "})
+    assert response.status_code == 200, response.text
+    assert _SEEN_LEVELS == [None]

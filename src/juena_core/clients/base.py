@@ -202,6 +202,7 @@ class BaseAgentClient:
         model: str | None,
         provider: str | Provider | None,
         thread_id: str | None,
+        level: str | None = None,
     ) -> dict[str, str]:
         data = {"message": message}
         provider_value = _provider_value(provider)
@@ -211,6 +212,8 @@ class BaseAgentClient:
             data["model"] = model
         if provider_value:
             data["provider"] = provider_value
+        if level:
+            data["level"] = level
         return data
 
     def _filesystem_request(self, method: str, thread_id: str, suffix: str = "", **kwargs):
@@ -547,6 +550,7 @@ class BaseAgentClient:
         provider: str | None,
         thread_id: str | None,
         attachments: Sequence[Any] | None,
+        level: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Build the URL and httpx kwargs for a new turn."""
         agent = self._require_agent()
@@ -557,7 +561,7 @@ class BaseAgentClient:
 
         if attachments:
             stream_kwargs["data"] = self._build_file_request_data(
-                message, model, provider, thread_id
+                message, model, provider, thread_id, level
             )
             stream_kwargs["files"] = self._build_attachment_payloads(attachments)
             return f"{self.base_url}/{agent}/stream_with_files", stream_kwargs
@@ -569,6 +573,8 @@ class BaseAgentClient:
             request.model = model  # type: ignore[assignment]
         if provider:
             request.provider = Provider(provider) if isinstance(provider, str) else provider
+        if level:
+            request.level = level  # type: ignore[assignment]
         stream_kwargs["json"] = request.model_dump(exclude_none=True)
         return f"{self.base_url}/{agent}/stream", stream_kwargs
 
@@ -597,6 +603,8 @@ class BaseAgentClient:
         provider: str | None = None,
         thread_id: str | None = None,
         attachments: Sequence[Any] | None = None,
+        *,
+        level: str | None = None,
     ) -> Generator[ChatMessage | dict[str, Any], None, None]:
         """Stream the agent's response synchronously.
 
@@ -609,6 +617,8 @@ class BaseAgentClient:
             provider: LLM provider to use for this turn.
             thread_id: Thread to continue, or ``None`` to start one.
             attachments: Files to stage for this turn.
+            level: Thinking level for this turn, or ``None`` for none. A
+                resume needs none: the server keeps the turn's level.
 
         Yields:
             Each parsed frame of the response.
@@ -619,7 +629,7 @@ class BaseAgentClient:
                 the server sent an error or an invalid frame.
         """
         url, stream_kwargs = self._build_stream_request(
-            message, model, provider, thread_id, attachments
+            message, model, provider, thread_id, attachments, level
         )
         yield from self._iter_stream(url, **stream_kwargs)
 
@@ -693,6 +703,8 @@ class BaseAgentClient:
         provider: str | None = None,
         thread_id: str | None = None,
         attachments: Sequence[Any] | None = None,
+        *,
+        level: str | None = None,
     ) -> AsyncGenerator[ChatMessage | dict[str, Any], None]:
         """Stream a turn without sharing the client's synchronous connection.
 
@@ -702,6 +714,8 @@ class BaseAgentClient:
             provider: LLM provider to use for this turn.
             thread_id: Thread to continue, or ``None`` to start one.
             attachments: Files to stage for this turn.
+            level: Thinking level for this turn, or ``None`` for none. A
+                resume needs none: the server keeps the turn's level.
 
         Yields:
             Each parsed frame of the response.
@@ -712,7 +726,7 @@ class BaseAgentClient:
                 the server sent an error or an invalid frame.
         """
         url, kwargs = self._build_stream_request(
-            message, model, provider, thread_id, attachments
+            message, model, provider, thread_id, attachments, level
         )
         async for chunk in self._aiter_stream(url, **kwargs):
             yield chunk

@@ -56,6 +56,7 @@ class AgentInputHandler:
         provider: str | None = None,
         model: str | None = None,
         control: Any = None,
+        level: str | None = None,
     ) -> AgentRunContext:
         """Build the config and runtime context for one agent run.
 
@@ -73,6 +74,7 @@ class AgentInputHandler:
             provider: The model provider. None means the configured default.
             model: The model name. None means the provider's default.
             control: Handle for steering and stopping the live run, if any.
+            level: The turn's thinking level. None means no level.
 
         Returns:
             The run's config, runtime context, run id and thread id.
@@ -110,6 +112,7 @@ class AgentInputHandler:
                 # it. See RuntimeModelContext for why both are needed.
                 run_id=str(run_id),
                 control=control,
+                level=level,
             ),
             run_id=run_id,
             thread_id=thread_id,

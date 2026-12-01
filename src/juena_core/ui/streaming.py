@@ -613,6 +613,7 @@ def stream_and_display_response(
         provider=st.session_state.selected_provider,
         model=st.session_state.selected_model,
         attachments=attachments,
+        level=st.session_state.get("selected_level"),
     )
     _stream_and_display_chunks(chunks, message_placeholder, should_rerun, custom_status)
 

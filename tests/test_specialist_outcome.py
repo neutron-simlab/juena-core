@@ -572,6 +572,43 @@ def test_a_short_lookup_or_a_note_the_specialist_wrote_is_not_copied() -> None:
         assert "Report saved for later work" not in result["messages"][-1].content
 
 
+
+def test_a_findings_write_the_budget_refused_still_gets_the_saved_report() -> None:
+    """A requested write is not a written note. When the level budget refuses
+    it, the server keeps its own copy, as it does when no note was asked for."""
+    from deepagents.middleware.filesystem import FilesystemMiddleware
+
+    from juena_core.agents.specialist_runtime import build_specialist_backend
+    from juena_core.agents.thinking_level import LEVEL_BUDGET_REFUSAL, Level, LevelBudgetMiddleware
+    from juena_core.server.agent.runtime_model_middleware import RuntimeModelContext
+
+    batch = AIMessage(content="", tool_calls=[
+        *[{"name": "lookup_value", "args": {}, "id": f"lookup-{n}"} for n in range(3)],
+        {"name": "write_file", "id": "note",
+         "args": {"file_path": "/findings/requested.md", "content": "The value is 17."}},
+    ])
+    agent = create_agent(
+        model=_ScriptedModel(responses=[batch, _report_call()]),
+        tools=[lookup_value],
+        response_format=ToolStrategy(SpecialistReport),
+        middleware=[
+            SpecialistOutcomeMiddleware(specialist_name="specialist"),
+            FilesystemMiddleware(backend=build_specialist_backend()),
+            LevelBudgetMiddleware({"balanced": Level("Balanced", 3, "Be brief.")}),
+        ],
+        context_schema=RuntimeModelContext,
+    )
+
+    result = agent.invoke(
+        {"messages": [HumanMessage(content="Find the value.")], "files": {}},
+        context=RuntimeModelContext(provider="blablador", model="fixture", level="balanced"),
+    )
+
+    refusal = next(m for m in result["messages"] if isinstance(m, ToolMessage) and m.tool_call_id == "note")
+    assert refusal.content == LEVEL_BUDGET_REFUSAL
+    assert {p for p in result["files"] if p.startswith("/findings/")} == {"/findings/the-value-is-17.md"}
+    assert "Report saved for later work: /findings/the-value-is-17.md" in result["messages"][-1].content
+
 def test_the_saved_report_crosses_back_to_the_supervisor() -> None:
     from juena_core.agents.delegation import SpecialistDelegate
 

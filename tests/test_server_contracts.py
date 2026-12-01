@@ -408,6 +408,34 @@ async def test_a_stale_interrupt_id_is_refused(configured) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_snapshot_the_caller_already_read_is_not_read_again(configured, tmp_path) -> None:
+    """The resume endpoint reads the checkpoint once, for the turn's level and
+    for the interrupt alike."""
+    set_artifact_store_for_tests(ArtifactStore(tmp_path / "a", tmp_path / "audit.jsonl"))
+    try:
+
+        class _Task:
+            interrupts = (_clarification(interrupt_id="i-9"),)
+
+        class _Snapshot:
+            tasks = (_Task(),)
+
+        class _Agent:
+            async def aget_state(self, config):
+                raise AssertionError("the snapshot was read again")
+
+        payload = ClarificationResumeInput(
+            kind="clarification", thread_id="t-1", interrupt_id="i-9", answer="yes"
+        )
+        command = await build_resume_command(
+            agent=_Agent(), config={}, user_id="u", payload=payload, snapshot=_Snapshot()
+        )
+        assert command.resume == {"i-9": "yes"}
+    finally:
+        set_artifact_store_for_tests(None)
+
+
+@pytest.mark.asyncio
 async def test_a_clarification_resumes_with_the_users_own_words(configured, tmp_path) -> None:
     set_artifact_store_for_tests(ArtifactStore(tmp_path / "a", tmp_path / "audit.jsonl"))
     try:

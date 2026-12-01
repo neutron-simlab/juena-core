@@ -16,7 +16,7 @@ import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, get_args
 from uuid import UUID, uuid4
 
 from fastapi import (
@@ -34,6 +34,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 from sse_starlette.sse import EventSourceResponse
 
+from juena_core.agents.thinking_level import recorded_turn_level
 from juena_core.filesystem.service import ConversationFilesystem
 from juena_core.filesystem.storage import WorkspaceBusy
 from juena_core.artifacts import get_artifact_store
@@ -41,7 +42,7 @@ from juena_core.config import settings
 from juena_core.log import get_logger
 from juena_core.schema.interrupts import ClarificationResumeInput
 from juena_core.schema.llm_models import Provider
-from juena_core.schema.server import StreamInput
+from juena_core.schema.server import StreamInput, ThinkingLevel
 from juena_core.schema.upload_limits import UploadPolicy
 from juena_core.server.agent.input_handler import AgentInputHandler
 from juena_core.server.agent.registry import get_agent, get_default_agent
@@ -475,6 +476,7 @@ def build_api_router(
         model: str | None,
         attachments: Sequence[UploadFile] | None = None,
         control: Any = None,
+        level: str | None = None,
     ) -> PreparedAgentInvocation:
         """Prepare LangGraph invocation kwargs for JSON and multipart requests."""
 
@@ -488,6 +490,7 @@ def build_api_router(
             model=model,
             run_id=UUID(control.id) if control is not None else None,
             control=control,
+            level=level,
         )
         if control is not None:
             control.agent, control.config = agent, run.config
@@ -566,6 +569,7 @@ def build_api_router(
                 model=model,
                 attachments=attachments,
                 control=control,
+                level=user_input.level,
             )
             kwargs = prepared.kwargs
             run_id = prepared.run_id
@@ -628,6 +632,9 @@ def build_api_router(
 
         try:
             agent = await get_agent(agent_id, provider=payload.provider, model=payload.model)
+            # One checkpoint read serves both the turn's level and the
+            # interrupt this reply answers.
+            snapshot = await agent.aget_state({"configurable": {"thread_id": payload.thread_id}})
             run = AgentInputHandler.build_run_context(
                 thread_id=payload.thread_id,
                 user_id=authenticated_user_id,
@@ -635,6 +642,9 @@ def build_api_router(
                 model=payload.model,
                 run_id=UUID(control.id) if control is not None else None,
                 control=control,
+                # The level the paused turn started with, not the one the
+                # client has selected now.
+                level=recorded_turn_level(snapshot),
             )
             if control is not None:
                 control.agent, control.config = agent, run.config
@@ -646,6 +656,7 @@ def build_api_router(
                 config=run.config,
                 user_id=authenticated_user_id,
                 payload=payload,
+                snapshot=snapshot,
             )
             kwargs = {"input": command, "config": run.config, "context": run.context}
             if control is None:
@@ -716,6 +727,7 @@ def build_api_router(
         thread_id: str | None = Form(None),
         provider: str | None = Form(None),
         model: str | None = Form(None),
+        level: str | None = Form(None),
         attachments: list[UploadFile] | None = File(default=None),
         user: Principal = Depends(principal),
         session: AsyncSession = Depends(get_db_session),
@@ -732,6 +744,10 @@ def build_api_router(
                 ) from e
         if (model_value := _form_field(model)) is not None:
             user_input.model = model_value
+        if (level_value := _form_field(level)) is not None:
+            if level_value not in get_args(ThinkingLevel):
+                raise HTTPException(status_code=400, detail=f"Unsupported level: {level_value}")
+            user_input.level = level_value  # type: ignore[assignment]
         if invocation_guard is not None:
             await invocation_guard(user, user_input.provider)
         resolved = _resolve_agent_id(agent_id)
