@@ -18,6 +18,7 @@ class UploadedAttachment:
         char_count: Characters in a text upload; None for a binary one.
         size_bytes: Size in bytes.
         media_type: The upload's media type, such as ``text/plain``.
+        markdown_path: Where the upload's Markdown conversion is, for a PDF.
     """
 
     original_filename: str
@@ -25,20 +26,22 @@ class UploadedAttachment:
     char_count: int | None = None
     size_bytes: int | None = None
     media_type: str | None = None
+    markdown_path: str | None = None
 
     @property
     def description(self) -> str:
         """The manifest's note on this file, such as ``from data.txt, 120 chars``."""
 
         size = f"{self.char_count} chars" if self.char_count is not None else f"{self.size_bytes} bytes"
-        return f"from {self.original_filename}, {size}"
+        markdown = f"; Markdown: {self.markdown_path}" if self.markdown_path is not None else ""
+        return f"from {self.original_filename}, {size}{markdown}"
 
     def display_metadata(self) -> dict[str, Any]:
         """Describe the upload for the transcript.
 
         Returns:
-            The file name plus whichever of character count, size and media
-            type are known.
+            The file name plus whichever of character count, size, media
+            type and Markdown path are known.
         """
 
         metadata: dict[str, Any] = {"name": self.original_filename}
@@ -48,6 +51,8 @@ class UploadedAttachment:
             metadata["size_bytes"] = self.size_bytes
         if self.media_type is not None:
             metadata["media_type"] = self.media_type
+        if self.markdown_path is not None:
+            metadata["markdown_path"] = self.markdown_path
         return metadata
 
 

@@ -9,8 +9,9 @@ files reach a shell or another program: that is the application's
 from __future__ import annotations
 
 import re
+from contextlib import nullcontext
 from dataclasses import replace
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from juena_core.server.chat.input_constants import (
     UPLOADS_PREFIX as _UPLOADS_PREFIX,
 )
 from juena_core.server.chat.input_types import PreparedCodeChatInputs, UploadedAttachment
+from juena_core.server.chat.pdf_conversion import PdfConversion
 from juena_core.server.chat.input_utils import (
     build_inputs_manifest,
     build_uploads_manifest,
@@ -155,10 +157,15 @@ async def normalize_uploaded_attachments(
     preserve_bytes: bool = False,
     upload_policy: UploadPolicy | None = None,
     thread_files: ThreadFiles | None = None,
+    pdf_conversion: PdfConversion | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> tuple[list[UploadedAttachment], dict[str, Any]]:
     """Validate a complete batch before publishing text state or workspace bytes.
 
-    Binary uploads are opt-in and never enter graph file state.
+    Binary uploads are opt-in and never enter graph file state. A PDF is
+    converted to Markdown before anything is published, and the Markdown is
+    published next to it as ``<path>.md``; a refused conversion refuses the
+    whole batch.
 
     Args:
         attachments: The uploaded files. All are closed before this returns.
@@ -172,13 +179,17 @@ async def normalize_uploaded_attachments(
             size limits.
         thread_files: The thread's persistent files. When given, uploads are
             written there instead of into graph state.
+        pdf_conversion: Converts PDF uploads to Markdown; required when the
+            batch has one.
+        on_status: Told when the batch waits for, or starts, a conversion.
 
     Returns:
         The accepted attachments, and the graph file-state update for them.
 
     Raises:
         ValueError: The batch is refused: by the upload policy, for its size,
-            for text that is not valid UTF-8, or for an invalid TIFF header.
+            for text that is not valid UTF-8, for an invalid TIFF or PDF
+            header, or because a PDF could not be converted.
     """
 
     uploads = list(attachments or [])
@@ -202,42 +213,69 @@ async def normalize_uploaded_attachments(
         )
         if errors:
             raise ValueError(" ".join(errors))
-        payloads: list[tuple[str, bytes]] = []
-        total = 0
-        for index, upload in enumerate(uploads, start=1):
-            original_name = upload.filename or f"upload_{index}.txt"
-            sanitized_name = sanitize_uploaded_filename(original_name)
-            staged_name = _dedupe_staged_name(sanitized_name, taken_names)
-            binary = Path(sanitized_name).suffix.lower() in policy.binary_suffixes
-            if binary and thread_files is None:
-                raise ValueError("Binary uploads require a conversation filesystem")
-            raw = await _read_upload_bounded(
-                upload, original_name, policy.file_limit(sanitized_name), policy.max_total_bytes - total,
-            )
-            total += len(raw)
-            text = None
-            if binary:
-                classic = raw.startswith((b"II\x2a\x00", b"MM\x00\x2a")) and len(raw) >= 8
-                big = raw.startswith((b"II\x2b\x00\x08\x00\x00\x00", b"MM\x00\x2b\x00\x08\x00\x00")) and len(raw) >= 16
-                if not (classic or big):
-                    raise ValueError(f"File '{original_name}' has an invalid TIFF header.")
-            else:
-                text = _decode_upload_text(raw, original_name)
-                if preserve_bytes:
-                    text = raw.decode("utf-8")
-            staged_path = f"{_UPLOADS_PREFIX}{staged_name}"
-            if thread_files is None:
-                files_update[staged_path] = create_file_data(text)
-            payloads.append((staged_name, raw))
-            normalized.append(UploadedAttachment(
-                original_filename=original_name, staged_path=staged_path,
-                char_count=len(text) if text is not None else None,
-                size_bytes=len(raw), media_type="image/tiff" if binary else "text/plain",
-            ))
+        has_pdf = any(
+            Path(sanitize_uploaded_filename(u.filename)).suffix.lower() == ".pdf" for u in uploads
+        ) and ".pdf" in policy.binary_suffixes
+        if has_pdf and pdf_conversion is None:
+            raise ValueError("PDF uploads require a PDF conversion")
+        payloads: list[tuple[str, bytes, bytes | None]] = []
+        # Admission comes before any upload is read, so a request waiting for a
+        # conversion slot holds none of its files' bytes.
+        async with pdf_conversion.admit(on_status) if has_pdf else nullcontext() as slot:
+            total = 0
+            for index, upload in enumerate(uploads, start=1):
+                original_name = upload.filename or f"upload_{index}.txt"
+                sanitized_name = sanitize_uploaded_filename(original_name)
+                staged_name = _dedupe_staged_name(sanitized_name, taken_names)
+                suffix = Path(sanitized_name).suffix.lower()
+                binary = suffix in policy.binary_suffixes
+                if binary and thread_files is None:
+                    raise ValueError("Binary uploads require a conversation filesystem")
+                raw = await _read_upload_bounded(
+                    upload, original_name, policy.file_limit(sanitized_name), policy.max_total_bytes - total,
+                )
+                total += len(raw)
+                text = None
+                if suffix == ".pdf" and binary:
+                    if not raw.startswith(b"%PDF-"):
+                        raise ValueError(f"File '{original_name}' has an invalid PDF header.")
+                    media_type = "application/pdf"
+                elif binary:
+                    classic = raw.startswith((b"II\x2a\x00", b"MM\x00\x2a")) and len(raw) >= 8
+                    big = raw.startswith((b"II\x2b\x00\x08\x00\x00\x00", b"MM\x00\x2b\x00\x08\x00\x00")) and len(raw) >= 16
+                    if not (classic or big):
+                        raise ValueError(f"File '{original_name}' has an invalid TIFF header.")
+                    media_type = "image/tiff"
+                else:
+                    text = _decode_upload_text(raw, original_name)
+                    if preserve_bytes:
+                        text = raw.decode("utf-8")
+                    media_type = "text/plain"
+                staged_path = f"{_UPLOADS_PREFIX}{staged_name}"
+                if thread_files is None:
+                    files_update[staged_path] = create_file_data(text)
+                payloads.append((staged_name, raw, None))
+                normalized.append(UploadedAttachment(
+                    original_filename=original_name, staged_path=staged_path,
+                    char_count=len(text) if text is not None else None,
+                    size_bytes=len(raw), media_type=media_type,
+                ))
+            for index, attachment in enumerate(normalized):
+                if attachment.media_type == "application/pdf":
+                    if on_status is not None:
+                        on_status(f"Converting {attachment.original_filename} to Markdown…")
+                    name, raw, _ = payloads[index]
+                    payloads[index] = (name, raw, await slot.run(raw, attachment.original_filename))
         if thread_files is not None and payloads:
             async with thread_files.aguard():
                 paths = thread_files.add_uploads(payloads)
-            normalized = [replace(upload, staged_path=path) for upload, path in zip(normalized, paths)]
+            normalized = [
+                replace(
+                    upload, staged_path=path,
+                    markdown_path=f"{path}.md" if payload[2] is not None else None,
+                )
+                for upload, path, payload in zip(normalized, paths, payloads)
+            ]
         return normalized, files_update
     finally:
         for upload in uploads:
@@ -284,6 +322,8 @@ async def prepare_code_chat_turn_inputs(
     allowed_suffixes: Collection[str] | None = None,
     thread_files: ThreadFiles | None = None,
     upload_policy: UploadPolicy | None = None,
+    pdf_conversion: PdfConversion | None = None,
+    on_status: Callable[[str], None] | None = None,
 ) -> PreparedCodeChatInputs | None:
     """Prepare staged ``/inputs`` files and a manifest for one chat turn.
 
@@ -297,6 +337,8 @@ async def prepare_code_chat_turn_inputs(
         thread_files: The thread's persistent files, if the application has
             them.
         upload_policy: Which uploads are accepted, and their size limits.
+        pdf_conversion: Converts PDF uploads to Markdown.
+        on_status: Told when the turn waits for, or starts, a conversion.
 
     Returns:
         The message override and file updates for this turn, or None when the
@@ -324,6 +366,8 @@ async def prepare_code_chat_turn_inputs(
         preserve_bytes=thread_files is not None,
         upload_policy=upload_policy,
         thread_files=thread_files,
+        pdf_conversion=pdf_conversion,
+        on_status=on_status,
     )
     files_update.update(uploaded_updates)
     if thread_files is not None:

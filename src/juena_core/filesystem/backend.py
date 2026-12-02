@@ -15,7 +15,7 @@ from deepagents.backends.protocol import (
 from deepagents.backends.utils import create_file_data, perform_string_replacement, slice_read_response
 from langgraph.runtime import get_runtime
 
-from juena_core.filesystem.service import get_filesystem
+from juena_core.filesystem.service import MAX_TEXT_READ_BYTES, get_filesystem, is_pdf
 from juena_core.runtime_context import _context_value
 
 
@@ -88,7 +88,7 @@ class ConversationBackend(BackendProtocol):
             limit: Maximum number of lines to read.
 
         Returns:
-            The requested lines, or an error for a binary, oversized or
+            The requested lines, or an error for a binary, PDF, oversized or
             unreadable file.
         """
         if self.directories_only:
@@ -96,8 +96,15 @@ class ConversationBackend(BackendProtocol):
         try:
             files, runtime = self._resolve()
             with files.guard(shared=True):
-                content = files.read(self._full(file_path), self._state_files(), limit=10 * 1024 * 1024 + 1)
-                if len(content) > 10 * 1024 * 1024:
+                full = self._full(file_path)
+                content = files.read(full, self._state_files(), limit=MAX_TEXT_READ_BYTES + 1)
+                if is_pdf(full, content):
+                    # A PDF can be plain ASCII, which would pass the checks below.
+                    markdown = f"{full}.md"
+                    hint = (f"; read `{markdown}`, its Markdown conversion"
+                            if self.root != "/inputs" and files.path(markdown).is_file() else "")
+                    raise ValueError(f"PDF files cannot be read with text tools{hint}")
+                if len(content) > MAX_TEXT_READ_BYTES:
                     raise ValueError("File is too large for text tools; use sandboxed processing")
                 if b"\x00" in content:
                     raise ValueError("Binary files cannot be read with text tools; use sandboxed processing")
@@ -169,8 +176,11 @@ class ConversationBackend(BackendProtocol):
             files, runtime = self._resolve()
             path = self._full(file_path)
             with files.guard():
+                raw = files.read(path, {})
+                if is_pdf(path, raw):
+                    return EditResult(error="PDF files cannot be edited with text tools")
                 # Match Deep Agents' text backend's universal newline handling.
-                content = files.read(path, {}).decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+                content = raw.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
                 result = perform_string_replacement(content, old_string, new_string, replace_all)
                 if isinstance(result, str):
                     return EditResult(error=result)

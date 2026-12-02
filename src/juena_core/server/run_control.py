@@ -169,6 +169,8 @@ class RunControl:
                         "This instruction ID already identifies different text"
                     )
                 return self.snapshot()
+            if self.state == "preparing":
+                raise ValueError("This response is not ready for instructions yet")
             if self.state != "running":
                 raise ValueError("This response is no longer accepting instructions")
             self.instructions[instruction_id] = Instruction(instruction_id, text)

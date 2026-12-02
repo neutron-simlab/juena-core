@@ -82,7 +82,8 @@ dependencies = [
     # "juena-core[ui]",    # add the Streamlit shell
     # "juena-core[mcp]",   # add the LangChain MCP client
     # "juena-core[sandbox]", # add rootless-Podman execution
-    # "juena-core[ui,mcp,sandbox]", # add all optional features
+    # "juena-core[pdf]",   # add Docling PDF-to-Markdown for uploads
+    # "juena-core[ui,mcp,sandbox,pdf]", # add all optional features
 ]
 
 [tool.uv.sources]
@@ -125,10 +126,20 @@ file. Applications can pass an optional `UploadPolicy` from
 `validate_attachments()`. It specifies text/binary extensions, per-type sizes,
 and the combined message limit. The legacy `allowed_suffixes` text override
 remains supported; do not pass both options. Binary uploads currently support
-TIFF and require the conversation filesystem. The server validates sizes and
-TIFF signatures, stores original bytes outside graph state, and publishes a
-batch only after every file passes validation. Image decoding belongs in the
-application's isolated processing tools.
+TIFF and PDF and require the conversation filesystem. The server validates sizes
+and TIFF and PDF signatures, stores original bytes outside graph state, and
+publishes a batch only after every file passes validation. Image decoding belongs
+in the application's isolated processing tools.
+
+PDF uploads also need a `PdfConversion` passed to `create_app()`. Each PDF is
+converted to Markdown before the turn starts, and the Markdown is published next
+to it as `<name>.pdf.md`, which the agent's text tools read. A PDF that cannot be
+converted refuses the message, and nothing from it is stored. Conversions run a
+few at a time in a bounded queue; with `run_controls`, the stream reports
+waiting and converting. The `pdf` extra provides a Docling converter without OCR
+(`juena_core.pdf.DoclingPdfConverter`); it brings torch, and its models are
+downloaded on first use unless `PdfSettings.artifacts_path` points at a local
+copy.
 
 ## Application wiring
 
@@ -359,6 +370,9 @@ uv run --frozen --extra ui --extra sandbox --group dev pytest -q
 ./scripts/check-imports.sh
 docker compose -f tests/compose.postgres.yml down --volumes
 ```
+
+The Docling tests (`tests/test_pdf_docling.py`) are skipped unless the `pdf`
+extra is installed; add `--extra pdf` to both commands to run them.
 
 The import-boundary check rejects dependencies on `juena-chatbot`,
 `vitess-ai-agent`, `juena-rag`, or `vitess-rag` from core.

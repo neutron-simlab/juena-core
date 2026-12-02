@@ -65,13 +65,14 @@ class UploadPolicy:
     """Application upload limits; binary files require a conversation filesystem.
 
     Creating a policy raises ``ValueError`` when the text and binary
-    extensions overlap, a binary extension is not TIFF, an extension is not
-    lowercase with a leading dot, or a limit is not positive.
+    extensions overlap, a binary extension is not TIFF or PDF, an extension is
+    not lowercase with a leading dot, or a limit is not positive.
 
     Attributes:
         text_suffixes: Extensions accepted as text, such as ``".py"``.
-        binary_suffixes: Extensions accepted as binary; only ``.tif`` and
-            ``.tiff``.
+        binary_suffixes: Extensions accepted as binary; only ``.tif``,
+            ``.tiff`` and ``.pdf``. PDFs also need a PDF conversion, which
+            the API router checks.
         max_text_bytes: Largest text file.
         max_binary_bytes: Largest binary file.
         max_total_bytes: Largest combined size of one message's files.
@@ -88,8 +89,8 @@ class UploadPolicy:
     def __post_init__(self) -> None:
         if self.text_suffixes & self.binary_suffixes:
             raise ValueError("Text and binary upload extensions must be disjoint")
-        if self.binary_suffixes - {".tif", ".tiff"}:
-            raise ValueError("Only TIFF binary uploads are supported")
+        if self.binary_suffixes - {".tif", ".tiff", ".pdf"}:
+            raise ValueError("Only TIFF and PDF binary uploads are supported")
         if any(s != s.lower() or not s.startswith(".") for s in self.suffixes):
             raise ValueError("Upload extensions must be lowercase and start with a dot")
         if min(self.max_text_bytes, self.max_binary_bytes, self.max_total_bytes, self.max_files) <= 0:

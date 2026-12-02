@@ -37,6 +37,10 @@ sandbox = [
     "podman>=5.8,<6",
     "requests>=2.32,<3",
 ]
+# PDF-to-Markdown for uploads (juena_core.pdf); brings torch with it.
+pdf = [
+    "docling>=2.155,<3",
+]
 
 [build-system]
 requires = ["hatchling"]
