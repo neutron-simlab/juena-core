@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ['ConversationFilesystem', 'ThreadFiles', 'configure_filesystem', 'get_filesystem', 'MAX_EDIT_BYTES', 'PREVIEW_BYTES', 'SCRATCH']
+__all__ = ['ConversationFilesystem', 'ThreadFiles', 'configure_filesystem', 'get_filesystem', 'is_pdf', 'MAX_EDIT_BYTES', 'MAX_TEXT_READ_BYTES', 'PREVIEW_BYTES', 'SCRATCH']
 
 import asyncio
 import hashlib
@@ -21,8 +21,25 @@ from juena_core.log import get_logger
 logger = get_logger(__name__)
 
 MAX_EDIT_BYTES = 1024 * 1024
+#: The largest file the agent's text tools read.
+MAX_TEXT_READ_BYTES = 10 * 1024 * 1024
 PREVIEW_BYTES = 64 * 1024
 SCRATCH = "/workspace/.scratch"
+
+
+def is_pdf(path: str, content: bytes) -> bool:
+    """Return whether a file is a PDF, by its name or its first bytes.
+
+    A PDF can be plain ASCII, so text checks alone would treat it as text.
+
+    Args:
+        path: The file's path.
+        content: The file's bytes, or at least its first five.
+
+    Returns:
+        True for a ``.pdf`` name in any case, or content starting ``%PDF-``.
+    """
+    return PurePosixPath(path).suffix.lower() == ".pdf" or content.startswith(b"%PDF-")
 
 
 class ConversationFilesystem:
@@ -260,32 +277,45 @@ class ThreadFiles:
         """
         return self.add_uploads([(name, content)])[0]
 
-    def add_uploads(self, uploads: list[tuple[str, bytes]]) -> list[str]:
+    def add_uploads(self, uploads: list[tuple[str, bytes] | tuple[str, bytes, bytes | None]]) -> list[str]:
         """Publish a validated batch under the files guard, rolling back failed writes.
 
         Args:
-            uploads: ``(name, content)`` pairs.
+            uploads: ``(name, content)`` pairs, or ``(name, content,
+                markdown)`` for an upload with a Markdown companion, which is
+                written next to it as ``<path>.md``.
 
         Returns:
-            Each upload's path under ``/workspace/uploads/``; a taken name gets
-            a ``_2``, ``_3``, ... suffix.
+            One path under ``/workspace/uploads/`` per upload, in order;
+            companions are not listed. A taken name, or a taken companion
+            name, gets a ``_2``, ``_3``, ... suffix.
         """
+        # Every path is recorded before its write: a write can install the file
+        # and still fail afterwards, and rollback must remove it then too.
         created: list[str] = []
+        primary: list[str] = []
         try:
-            for name, content in uploads:
+            for name, content, *rest in uploads:
+                companion = rest[0] if rest else None
                 candidate = f"/workspace/uploads/{name}"
                 index = 2
-                while self.path(candidate).exists():
+                while self.path(candidate).exists() or (
+                    companion is not None and self.path(f"{candidate}.md").exists()
+                ):
                     candidate = f"/workspace/uploads/{Path(name).stem}_{index}{Path(name).suffix}"
                     index += 1
                 created.append(candidate)
                 self.store.put(self.workspace_id, candidate, content, create=True)
+                primary.append(candidate)
+                if companion is not None:
+                    created.append(f"{candidate}.md")
+                    self.store.put(self.workspace_id, f"{candidate}.md", companion, create=True)
         except BaseException:
             for path in created:
                 self.path(path).unlink(missing_ok=True)
             self.store.invalidate_usage(self.workspace_id)
             raise
-        return created
+        return primary
 
     def read(self, path: str, state_files: dict[str, Any], *, limit: int | None = None) -> bytes:
         """Read a conversation file's bytes.
@@ -432,6 +462,8 @@ class ThreadFiles:
                 text_file = "\x00" not in text
             except UnicodeDecodeError:
                 text, text_file = "", False
+        if is_pdf(resolved, content):
+            text, text_file = "", False
         writable = path.startswith("/workspace/") and not path.startswith(SCRATCH + "/")
         return {"path": path, "size": size, "modified_at": modified_at, "writable": writable,
                 "text": text[:PREVIEW_BYTES] if size > MAX_EDIT_BYTES else text,
@@ -462,7 +494,7 @@ class ThreadFiles:
         if len(content) > MAX_EDIT_BYTES or "\x00" in text:
             raise ValueError("Editing requires UTF-8 text of at most 1 MiB")
         original = self.read(path, {}, limit=MAX_EDIT_BYTES + 1)
-        if len(original) > MAX_EDIT_BYTES or b"\x00" in original:
+        if len(original) > MAX_EDIT_BYTES or b"\x00" in original or is_pdf(path, original):
             raise ValueError("This file is not editable text")
         original.decode("utf-8")
         return self.store.put(self.workspace_id, path, content, revision=revision)

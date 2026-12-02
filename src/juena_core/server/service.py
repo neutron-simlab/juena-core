@@ -45,6 +45,7 @@ from juena_core.server.api.endpoints import (
     build_api_router,
 )
 from juena_core.server.chat.endpoints import build_chat_router
+from juena_core.server.chat.pdf_conversion import PdfConversion
 from juena_core.server.database.checkpointer import checkpointer_lifespan
 from juena_core.server.database.connection import database_lifespan
 from juena_core.server.database.store import store_lifespan
@@ -146,6 +147,7 @@ def create_app(
     closing_note: str = DEFAULT_CLOSING_NOTE,
     allowed_suffixes: Collection[str] | None = None,
     upload_policy: UploadPolicy | None = None,
+    pdf_conversion: PdfConversion | None = None,
     run_controls: bool = False,
     title: str = "juena-core",
     version: str = "0.1.0",
@@ -176,6 +178,8 @@ def create_app(
         closing_note: Last paragraph of a staged-input manifest.
         allowed_suffixes: Legacy text upload extensions this application accepts.
         upload_policy: Optional text/binary upload policy; mutually exclusive with allowed_suffixes.
+        pdf_conversion: Converts PDF uploads to Markdown; required when
+            ``upload_policy`` accepts ``.pdf``. See ``juena_core.pdf``.
         run_controls: Add routes to read, steer and stop a running reply, and
             allow only one run per conversation at a time.
         title: Application name, shown in ``/health``.
@@ -263,6 +267,7 @@ def create_app(
             closing_note=closing_note,
             allowed_suffixes=allowed_suffixes,
             upload_policy=upload_policy,
+            pdf_conversion=pdf_conversion,
             run_controls=run_controls,
         )
     )

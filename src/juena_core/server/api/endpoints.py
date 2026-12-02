@@ -47,6 +47,7 @@ from juena_core.schema.upload_limits import UploadPolicy
 from juena_core.server.agent.input_handler import AgentInputHandler
 from juena_core.server.agent.registry import get_agent, get_default_agent
 from juena_core.server.chat.inputs import prepare_code_chat_turn_inputs
+from juena_core.server.chat.pdf_conversion import PdfConversion
 from juena_core.server.chat.repository import (
     ChatNotFoundError,
     ChatDeletedError,
@@ -255,6 +256,7 @@ def build_api_router(
     closing_note: str = DEFAULT_CLOSING_NOTE,
     allowed_suffixes: Collection[str] | None = None,
     upload_policy: UploadPolicy | None = None,
+    pdf_conversion: PdfConversion | None = None,
     run_controls: bool = False,
 ) -> APIRouter:
     """Build the agent-invocation router against one application's seams.
@@ -278,8 +280,11 @@ def build_api_router(
         closing_note: Last paragraph of a staged-input manifest.
         allowed_suffixes: Legacy text upload extensions this application accepts.
         upload_policy: Optional text/binary upload policy; mutually exclusive with allowed_suffixes.
+        pdf_conversion: Converts PDF uploads to Markdown before the turn
+            starts. Required when ``upload_policy`` accepts ``.pdf``.
         run_controls: Add the run status, steer and stop routes, and allow only
-            one run per thread at a time.
+            one run per thread at a time. With them, a conversion's progress
+            is reported in the stream.
 
     Returns:
         The router, ready for ``app.include_router``.
@@ -293,6 +298,8 @@ def build_api_router(
         raise ValueError("Specify upload_policy or allowed_suffixes, not both")
     if upload_policy and upload_policy.binary_suffixes and filesystem is None:
         raise ValueError("Binary uploads require a conversation filesystem")
+    if upload_policy and ".pdf" in upload_policy.binary_suffixes and pdf_conversion is None:
+        raise ValueError("PDF uploads require a PDF conversion")
     router = APIRouter()
     workspace = workspace or ThreadWorkspace()
     thread_activity = thread_activity or ThreadActivity()
@@ -492,14 +499,19 @@ def build_api_router(
             control=control,
             level=level,
         )
+        # The run stays "preparing" until the graph is about to start: it takes
+        # no instructions yet, and a run stopped or refused before then never
+        # reached the graph, so finalizing it must not write the thread's history.
         if control is not None:
-            control.agent, control.config = agent, run.config
             control.check()
-            control.state = "running"
-            control.emit()
 
         if await first_pending_interrupt(agent, run.config) is not None:
             raise ValueError("Answer the pending question or approval before sending a new message")
+
+        on_status = None
+        if control is not None and control.notify is not None:
+            def on_status(label: str) -> None:
+                control.notify(events.status_event(events.PHASE_THINKING, label))
 
         prepared = await prepare_code_chat_turn_inputs(
             agent,
@@ -510,6 +522,8 @@ def build_api_router(
             allowed_suffixes=allowed_suffixes,
             upload_policy=upload_policy,
             thread_files=filesystem.for_thread(user_id, run.thread_id) if filesystem else None,
+            pdf_conversion=pdf_conversion,
+            on_status=on_status,
         )
         if workspace.stage is not None:
             await workspace.stage(
@@ -530,6 +544,11 @@ def build_api_router(
             "config": run.config,
             "context": run.context,
         }
+        if control is not None:
+            control.check()
+            control.agent, control.config = agent, run.config
+            control.state = "running"
+            control.emit()
 
         return PreparedAgentInvocation(
             kwargs=kwargs,

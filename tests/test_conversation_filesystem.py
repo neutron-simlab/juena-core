@@ -297,6 +297,30 @@ def test_api_reads_saves_conflicts_and_downloads(api, files):
     assert api.get(url + "/file", params={"path": "/etc/passwd"}).status_code == 403
 
 
+def test_ascii_pdf_is_never_read_or_edited_as_text(api, files, monkeypatch):
+    from pdf_samples import text_pdf
+
+    raw = text_pdf(["Neutron scattering"])
+    assert b"\x00" not in raw and raw.decode("ascii")
+    path = files.add_uploads([("paper.pdf", raw, b"# Neutron scattering\n")])[0]
+    renamed = files.add_upload("paper.txt", raw)
+    backend = runtime_backend(monkeypatch)
+    read = backend.read("/uploads/paper.pdf")
+    assert read.file_data is None and "read `/workspace/uploads/paper.pdf.md`" in read.error
+    assert "PDF" in backend.read("/uploads/paper.txt").error
+    assert backend.read("/uploads/paper.pdf.md").file_data is not None
+    assert [m["path"] for m in backend.grep("Neutron", "/uploads").matches] == ["/uploads/paper.pdf.md"]
+    assert "PDF" in backend.edit("/uploads/paper.pdf", "Neutron", "Proton").error
+    base = "/threads/conversation/filesystem"
+    for pdf in (path, renamed):
+        preview = api.get(base + "/file", params={"path": pdf}).json()
+        assert (preview["is_text"], preview["editable"], preview["text"]) == (False, False, "")
+        assert api.get(base + "/download", params={"path": pdf}).content == raw
+        with pytest.raises(ValueError, match="not editable"):
+            files.save(pdf, "changed", preview["revision"])
+    assert files.read(path, {}) == raw and files.read(renamed, {}) == raw
+
+
 def test_binary_original_is_downloadable_private_and_deleted_with_conversation(api, files, filesystem):
     data = b"II\x2a\x00\x08\x00\x00\x00\xff\x00"
     path = files.add_upload("detector.tif", data)
