@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -17,6 +18,7 @@ from deepagents.backends.protocol import (
     FileDownloadResponse,
     FileUploadResponse,
 )
+from opensandbox.exceptions import SandboxApiException
 from opensandbox.models.execd import RunCommandOpts
 from psycopg.types.json import Json
 
@@ -288,7 +290,18 @@ class OpenSandboxBackend:
                 ):
                     responses.append(FileUploadResponse(path=path, error="permission_denied"))
                     continue
-                sandbox.files.write_file(path, data, mode=0o600)
+                try:
+                    # execd parses the wire value as octal digits, like chmod(1).
+                    sandbox.files.write_file(path, data, mode=600)
+                except Exception as exc:
+                    self.run.unusable = True
+                    detail = type(exc).__name__
+                    if isinstance(exc, SandboxApiException) and exc.status_code is not None:
+                        detail += f", HTTP {exc.status_code}"
+                    reason = f"OpenSandbox failed to write {path} ({detail}). Start a new analysis turn."
+                    logger.exception("OpenSandbox write failed run=%s path=%s", self.id, path)
+                    self.run.control.stop(failure=reason)
+                    raise asyncio.CancelledError from exc
                 responses.append(FileUploadResponse(path=path))
             _publish(self.run, sandbox)
         return responses

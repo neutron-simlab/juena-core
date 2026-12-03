@@ -91,7 +91,7 @@ async def run_in_own_task(
                 raise
         except BaseException as error:
             if control is not None:
-                control.failure = "The response failed"
+                control.failure = control.failure or "The response failed"
             queue.put_nowait((_ERROR, error))
             raise
         finally:
