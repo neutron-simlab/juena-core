@@ -556,7 +556,11 @@ def build_api_router(
             if control is None or filesystem is None:
                 raise ValueError("Analysis requires an authenticated foreground run")
             files = filesystem.for_thread(user_id, run.thread_id)
-            uploads = [a.staged_path for a in prepared.attachments] if prepared else []
+            uploads = []
+            for attachment in prepared.attachments if prepared else ():
+                uploads.append(attachment.staged_path)
+                if attachment.markdown_path:
+                    uploads.append(attachment.markdown_path)
             revisions = await asyncio.to_thread(snapshot, files, selected_files or [], uploads)
             control.analysis_run = OpenSandboxRun(control, files, revisions)
             if revisions:
