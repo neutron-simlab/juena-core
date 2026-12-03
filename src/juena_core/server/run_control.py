@@ -182,11 +182,13 @@ class RunControl:
             self.emit()
             return self.snapshot()
 
-    def stop(self) -> None:
+    def stop(self, *, failure: str | None = None) -> None:
         """Close admission before asking the response task to unwind."""
         with self.lock:
             if self.state not in {"preparing", "running"}:
                 return
+            if failure is not None:
+                self.failure = failure
             self.state = "stopping"
             self.cancelled.set()
             logger.info("Stop requested run=%s", self.id)
@@ -292,7 +294,7 @@ class RunControl:
         """
 
         if payload.get("type") == "error":
-            self.failure = "The response failed"
+            self.failure = self.failure or "The response failed"
         elif payload.get("type") == "token":
             self.partial_text += payload.get("content", "")
         elif (
@@ -447,7 +449,7 @@ async def _reconcile(control: RunControl) -> None:
         answered = {m.tool_call_id for m in messages if isinstance(m, ToolMessage)}
         updates = [
             ToolMessage(
-                content="Cancelled by the user. Do not resume this action.",
+                content=control.failure or "Cancelled by the user. Do not resume this action.",
                 tool_call_id=call["id"],
             )
             for message in messages
@@ -460,14 +462,14 @@ async def _reconcile(control: RunControl) -> None:
                 AIMessage(
                     id=f"partial:{control.id}",
                     content=control.partial_text,
-                    additional_kwargs={"run_status": "cancelled"},
+                    additional_kwargs={"run_status": "failed" if control.failure else "cancelled"},
                 )
             )
         updates.append(
             AIMessage(
                 id=f"stopped:{control.id}",
-                content="Response stopped.",
-                additional_kwargs={"run_status": "cancelled"},
+                content=control.failure or "Response stopped.",
+                additional_kwargs={"run_status": "failed" if control.failure else "cancelled"},
             )
         )
     values = {}

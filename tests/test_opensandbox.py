@@ -274,3 +274,49 @@ async def test_lost_create_response_reconciles_by_metadata_without_replaying(
         pytest.fail("An uncertain create should not be retried")
     run.close()
     assert not provider.running and run.admission_released()
+
+
+@pytest.mark.asyncio
+async def test_write_sends_permission_digits_to_execd(fs, provider, monkeypatch):
+    control = RunControl(user_id="owner", thread_id="chat")
+    run = provider.lifecycle.OpenSandboxRun(control, fs.for_thread("owner", "chat"), {})
+    monkeypatch.setattr(provider.backend, "_publish", lambda *args: [])
+    try:
+        path = "/workspace/outputs/script.py"
+        result, = provider.backend.OpenSandboxBackend(run).upload_files([(path, b"print(1)")])
+        assert result.error is None
+        run.sandbox.files.write_file.assert_called_once_with(path, b"print(1)", mode=600)
+    finally:
+        run.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_write_stops_retries_and_persists_reason(fs, provider):
+    from langchain_core.messages import AIMessage
+    from unittest.mock import AsyncMock
+    from opensandbox.exceptions import SandboxApiException
+
+    control = RunControl(user_id="owner", thread_id="chat")
+    run = provider.lifecycle.OpenSandboxRun(control, fs.for_thread("owner", "chat"), {})
+    control.analysis_run = run
+    control.agent = AsyncMock()
+    control.config = {"configurable": {"thread_id": "chat"}}
+    control.agent.aget_state.return_value = SimpleNamespace(values={"messages": []}, tasks=[])
+    backend = provider.backend.OpenSandboxBackend(run)
+    path = "/workspace/outputs/script.py"
+    with run.operation() as sandbox:
+        sandbox.files.write_file.side_effect = SandboxApiException("private upstream payload", status_code=400)
+    try:
+        with pytest.raises(asyncio.CancelledError):
+            backend.upload_files([(path, b"print(1)")])
+        with pytest.raises(asyncio.CancelledError):
+            backend.execute("python /workspace/outputs/script.py")
+        sandbox.files.write_file.assert_called_once()
+        assert sandbox.commands.run.call_count == 1  # guest storage check only
+        await control.finalize(False)
+        assert control.state == "failed" and "HTTP 400" in control.error and path in control.error
+        messages = control.agent.aupdate_state.await_args_list[0].args[1]["messages"]
+        assert isinstance(messages[-1], AIMessage) and messages[-1].content == control.error
+        assert "private upstream payload" not in control.error
+    finally:
+        run.close()
