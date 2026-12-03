@@ -191,6 +191,8 @@ def start_response(message, *, attachments=None):
     """
     client = st.session_state.client
     controller = get_stream_controller()
+    selection = st.session_state.get("analysis_selection", {}).get(st.session_state.thread_id, {})
+    options = {"selected_files": [{"path": p, "revision": rev} for p, rev in selection.items()]} if selection else {}
     chunks = client.astream(
         message,
         st.session_state.selected_model,
@@ -198,6 +200,7 @@ def start_response(message, *, attachments=None):
         st.session_state.thread_id,
         attachments,
         level=st.session_state.get("selected_level"),
+        **options,
     )
     controller.start(st.session_state.thread_id, chunks)
     st.rerun()

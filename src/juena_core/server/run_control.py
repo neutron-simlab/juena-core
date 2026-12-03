@@ -110,6 +110,8 @@ class RunControl:
         self.failure: str | None = None
         self.cleanup_failed = False
         self.sandbox_jobs = None
+        self.analysis_run = None
+        self.provider_cleanup_pending = False
         self.task: asyncio.Task | None = None
         self.agent: Any = None
         self.config: dict | None = None
@@ -312,9 +314,14 @@ class RunControl:
             if not completed:
                 self.cancelled.set()
             self.state = "finalizing"
-        sandbox_confirmed = not self.cancelled.is_set()
+        sandbox_confirmed = not self.cancelled.is_set() and self.analysis_run is None
         try:
-            with anyio.fail_after(20, shield=True):
+            with anyio.fail_after(100 if self.analysis_run is not None else 20, shield=True):
+                if self.analysis_run is not None:
+                    self.provider_cleanup_pending = True
+                    await asyncio.to_thread(self.analysis_run.close)
+                    self.provider_cleanup_pending = False
+                    sandbox_confirmed = True
                 if self.cancelled.is_set():
                     await _cancel_sandbox(self)
                     sandbox_confirmed = True

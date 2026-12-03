@@ -136,6 +136,14 @@ def build_filesystem_router(principal: PrincipalDependency, filesystem: Conversa
                 "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
             })
 
+    @router.get("/analysis-file")
+    async def analysis_file(thread_id: str, path: str = Query(..., max_length=4096),
+                            user: Principal = Depends(principal), session: AsyncSession = Depends(get_db_session)):
+        from juena_core.sandbox.selection import read_selection
+        async with access(thread_id, user, session) as (files, _state):
+            _, revision = await asyncio.to_thread(read_selection, files, _browser_path(path))
+            return {"path": path, "revision": revision}
+
     @router.put("/file")
     async def save_file(thread_id: str, payload: SaveFileInput, request: Request,
                         user: Principal = Depends(principal), session: AsyncSession = Depends(get_db_session)) -> dict[str, str]:

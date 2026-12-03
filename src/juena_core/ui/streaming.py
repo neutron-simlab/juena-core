@@ -1113,6 +1113,10 @@ def _render_response_fragment(*, custom_status=None):
         for chunk in controller.drain():
             if isinstance(chunk, dict) and chunk.get("type") == "run":
                 update_instruction_messages(chunk)
+            elif isinstance(chunk, dict) and chunk.get("type") == "analysis_files":
+                # This acknowledges the current turn. Only an explicit Files
+                # panel selection grants a file to subsequent messages.
+                continue
             elif is_status_chunk(chunk, custom_status):
                 apply_status_chunk(activity, chunk, custom_status)
                 view.label = chunk.get("label") or view.label

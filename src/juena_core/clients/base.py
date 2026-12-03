@@ -551,6 +551,7 @@ class BaseAgentClient:
         thread_id: str | None,
         attachments: Sequence[Any] | None,
         level: str | None = None,
+        selected_files: list[dict[str, str]] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Build the URL and httpx kwargs for a new turn."""
         agent = self._require_agent()
@@ -563,10 +564,12 @@ class BaseAgentClient:
             stream_kwargs["data"] = self._build_file_request_data(
                 message, model, provider, thread_id, level
             )
+            if selected_files:
+                stream_kwargs["data"]["selected_files"] = json.dumps(selected_files)
             stream_kwargs["files"] = self._build_attachment_payloads(attachments)
             return f"{self.base_url}/{agent}/stream_with_files", stream_kwargs
 
-        request = StreamInput(message=message)
+        request = StreamInput(message=message, selected_files=selected_files)
         if thread_id:
             request.thread_id = thread_id
         if model:
@@ -605,6 +608,7 @@ class BaseAgentClient:
         attachments: Sequence[Any] | None = None,
         *,
         level: str | None = None,
+        selected_files: list[dict[str, str]] | None = None,
     ) -> Generator[ChatMessage | dict[str, Any], None, None]:
         """Stream the agent's response synchronously.
 
@@ -629,7 +633,7 @@ class BaseAgentClient:
                 the server sent an error or an invalid frame.
         """
         url, stream_kwargs = self._build_stream_request(
-            message, model, provider, thread_id, attachments, level
+            message, model, provider, thread_id, attachments, level, selected_files
         )
         yield from self._iter_stream(url, **stream_kwargs)
 
@@ -705,6 +709,7 @@ class BaseAgentClient:
         attachments: Sequence[Any] | None = None,
         *,
         level: str | None = None,
+        selected_files: list[dict[str, str]] | None = None,
     ) -> AsyncGenerator[ChatMessage | dict[str, Any], None]:
         """Stream a turn without sharing the client's synchronous connection.
 
@@ -726,7 +731,7 @@ class BaseAgentClient:
                 the server sent an error or an invalid frame.
         """
         url, kwargs = self._build_stream_request(
-            message, model, provider, thread_id, attachments, level
+            message, model, provider, thread_id, attachments, level, selected_files
         )
         async for chunk in self._aiter_stream(url, **kwargs):
             yield chunk

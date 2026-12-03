@@ -22,7 +22,7 @@ def _component():
 
 @st.fragment
 def render_filesystem(*, api_url: str, thread_id: str, session_scope: str,
-                      refresh_generation: int = 0) -> None:
+                      refresh_generation: int = 0, analysis: bool = False) -> None:
     """Mount before consuming chat SSE; file requests run entirely in the browser.
 
     Only view bookkeeping and explicit composer handoffs cross the Python bridge.
@@ -34,6 +34,7 @@ def render_filesystem(*, api_url: str, thread_id: str, session_scope: str,
         session_scope: Names the signed-in browser session; a new value forgets
             the saved views.
         refresh_generation: Increase it to make the panel reload its listing.
+        analysis: Allow the user to select workspace file revisions for analysis.
     """
     if not (_ASSETS / "filesystem.js").is_file():
         st.error("Build juena-core's explorer: cd frontend/filesystem && npm ci && npm run build")
@@ -42,6 +43,7 @@ def render_filesystem(*, api_url: str, thread_id: str, session_scope: str,
         st.session_state.filesystem_scope = session_scope
         st.session_state.filesystem_views = {}
         st.session_state.filesystem_seen_events = set()
+        st.session_state.analysis_selection = {}
         st.session_state.pop("filesystem_mention", None)
     views = st.session_state.filesystem_views
     key = f"filesystem:{session_scope}:{thread_id}"
@@ -53,10 +55,11 @@ def render_filesystem(*, api_url: str, thread_id: str, session_scope: str,
 
     def auth_lost():
         views.clear()
+        st.session_state.analysis_selection = {}
         st.session_state.pop("filesystem_mention", None)
 
     result = _component()(
-        data={"apiUrl": api_url.rstrip("/"), "threadId": thread_id,
+        data={**({"analysis": True} if analysis else {}), "apiUrl": api_url.rstrip("/"), "threadId": thread_id,
               "sessionScope": session_scope, "refreshGeneration": refresh_generation,
               "initialView": views.get(thread_id)},
         key=key, default={"view": views.get(thread_id), "ask": None},
@@ -69,5 +72,8 @@ def render_filesystem(*, api_url: str, thread_id: str, session_scope: str,
     seen = st.session_state.filesystem_seen_events
     if event and event.get("thread_id") == st.session_state.get("thread_id") and event["id"] not in seen:
         seen.add(event["id"])
-        st.session_state.filesystem_mention = event
+        if analysis and event.get("revision"):
+            st.session_state.analysis_selection.setdefault(thread_id, {})[event["path"]] = event["revision"]
+        else:
+            st.session_state.filesystem_mention = event
         st.rerun(scope="app")

@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 __all__ = [
     "SandboxRuntimeSettings",
+    "OpenSandboxSettings",
     "configure_sandbox",
     "sandbox_settings",
     "sandbox_enabled",
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class OpenSandboxSettings:
+    """Private service address and two views of the selected-file staging directory."""
+
+    domain: str
+    api_key: str = field(repr=False)
+    image: str
+    staging_root: Path
+    host_staging_root: Path
+    protocol: str = "http"
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,12 +58,21 @@ class SandboxRuntimeSettings:
     idle_ttl_seconds: int = 24 * 3600
     cpu_limit: str = "2"
     memory_limit: str = "4g"
+    opensandbox: OpenSandboxSettings | None = None
 
 
 _sandbox_settings: SandboxRuntimeSettings | None = None
 
 
 def _validate(value: SandboxRuntimeSettings) -> None:
+    provider = value.opensandbox
+    if value.enabled and provider is not None:
+        if not (provider.domain and provider.api_key and provider.image):
+            raise ValueError("OpenSandbox requires a domain, API key and scientific image")
+        if provider.protocol not in {"https", "http"} or "/" in provider.domain:
+            raise ValueError("Invalid OpenSandbox service address")
+        if not (provider.staging_root.is_absolute() and provider.host_staging_root.is_absolute()):
+            raise ValueError("OpenSandbox staging paths must be absolute")
     if value.concurrency < 1:
         raise ValueError("sandbox concurrency must be at least 1")
     if value.execution_timeout_seconds <= 0:
@@ -70,9 +92,9 @@ def _validate(value: SandboxRuntimeSettings) -> None:
 def configure_sandbox(settings_: SandboxRuntimeSettings) -> None:
     """Install sandbox settings before constructing the FastAPI application.
 
-    Importing the optional ORM model here attaches ``sandbox_jobs`` to core's
-    metadata before ``create_app`` runs ``create_all``. An application that
-    never enables this feature never imports the model or creates the table.
+    Import the selected provider's ORM model before the application creates
+    its tables. OpenSandbox uses ``opensandbox_runs`` for admission and
+    recovery. The Podman worker uses the ``sandbox_jobs`` queue.
 
     Args:
         settings_: The settings to install.
@@ -87,7 +109,9 @@ def configure_sandbox(settings_: SandboxRuntimeSettings) -> None:
     if _sandbox_settings is not None and _sandbox_settings != settings_:
         raise RuntimeError("configure_sandbox() has already been called")
     _sandbox_settings = settings_
-    if settings_.enabled:
+    if settings_.enabled and settings_.opensandbox is not None:
+        from juena_core.sandbox import session_model as _sessions  # noqa: F401
+    elif settings_.enabled:
         from juena_core.sandbox import models as _models  # noqa: F401
 
 

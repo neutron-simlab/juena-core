@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
@@ -38,6 +39,7 @@ from juena_core.server.run_control import control_from
 
 __all__ = [
     "RuntimePodmanSandboxBackend",
+    "runtime_sandbox_backend",
     "sandbox_enabled",
     "get_workspace_store",
     "set_workspace_store_for_tests",
@@ -187,32 +189,32 @@ async def sandbox_lifespan() -> AsyncGenerator[None, None]:
         Control while the API runs.
     """
 
-    try:
-        yield
-    finally:
-        close_sandbox_jobs()
+    if sandbox_enabled() and sandbox_settings().opensandbox is not None:
+        from juena_core.sandbox.opensandbox_run import recover_runs
+
+        async def reconcile():
+            while True:
+                try:
+                    await asyncio.to_thread(recover_runs)
+                except Exception:
+                    logging.getLogger(__name__).exception("OpenSandbox reconciliation will retry")
+                await asyncio.sleep(30)
+
+        task = asyncio.create_task(reconcile())
+        try:
+            yield
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+    else:
+        try:
+            yield
+        finally:
+            close_sandbox_jobs()
 
 
-class RuntimePodmanSandboxBackend(BaseSandbox):
-    """Resolve the tenant-bound Podman sandbox from the active graph runtime."""
-
-    @staticmethod
-    def _resolve() -> PodmanSandboxBackend:
-        """Build the backend for the conversation of the running graph."""
-        runtime = get_runtime()
-        identity = _SandboxIdentity.from_runtime(runtime)
-        control = control_from(runtime.context)
-        return PodmanSandboxBackend(
-            jobs=get_sandbox_jobs(),
-            workspaces=get_workspace_store(),
-            tenant_id=identity.tenant_id,
-            workspace_id=identity.workspace_id,
-            user_id=identity.user_id,
-            thread_id=identity.thread_id,
-            # Delegated graphs have their own config; Stop owns the root run.
-            run_id=control.id if control is not None else identity.run_id,
-            control=control,
-        )
+class _RuntimeSandboxBackend(BaseSandbox):
+    """Resolve the tool backend inside the current LangGraph execution context."""
 
     @property
     def id(self) -> str:
@@ -227,7 +229,7 @@ class RuntimePodmanSandboxBackend(BaseSandbox):
             timeout: Seconds to allow. None means the configured limit.
 
         Returns:
-            The command's result, as :meth:`PodmanSandboxBackend.execute` gives it.
+            The provider's command result.
         """
         return self._resolve().execute(command, timeout=timeout)
 
@@ -252,6 +254,49 @@ class RuntimePodmanSandboxBackend(BaseSandbox):
             One response per path, in order.
         """
         return self._resolve().download_files(paths)
+
+
+class RuntimePodmanSandboxBackend(_RuntimeSandboxBackend):
+    """Resolve the tenant-bound Podman sandbox from the active graph runtime."""
+
+    @staticmethod
+    def _resolve() -> PodmanSandboxBackend:
+        """Build the backend for the conversation of the running graph."""
+        runtime = get_runtime()
+        identity = _SandboxIdentity.from_runtime(runtime)
+        control = control_from(runtime.context)
+        return PodmanSandboxBackend(
+            jobs=get_sandbox_jobs(),
+            workspaces=get_workspace_store(),
+            tenant_id=identity.tenant_id,
+            workspace_id=identity.workspace_id,
+            user_id=identity.user_id,
+            thread_id=identity.thread_id,
+            # Delegated graphs have their own config; Stop owns the root run.
+            run_id=control.id if control is not None else identity.run_id,
+            control=control,
+        )
+
+
+class RuntimeOpenSandboxBackend(_RuntimeSandboxBackend):
+    """Delegate Deep Agents file tools and execution to the authenticated root run."""
+
+    @staticmethod
+    def _resolve():
+        from juena_core.sandbox.opensandbox_backend import OpenSandboxBackend
+        context = get_runtime().context
+        control = control_from(context)
+        if (control is None or control.analysis_run is None
+                or control.user_id != _context_value(context, "user_id")
+                or control.thread_id != _context_value(context, "thread_id")):
+            raise RuntimeError("Analysis requires an authenticated foreground run")
+        return OpenSandboxBackend(control.analysis_run)
+
+
+def runtime_sandbox_backend():
+    if sandbox_settings().opensandbox is not None:
+        return RuntimeOpenSandboxBackend()
+    return RuntimePodmanSandboxBackend()
 
 
 def build_sandbox_backend(
@@ -279,7 +324,7 @@ def build_sandbox_backend(
     if not sandbox_enabled():
         raise RuntimeError("Cannot build a sandbox backend while SANDBOX_ENABLED is false")
 
-    sandbox = RuntimePodmanSandboxBackend()
+    sandbox = runtime_sandbox_backend()
     routes: dict[str, Any] = {
         "/inputs/": ReadOnlySandboxInputsBackend(sandbox),
         # Graph state, never the container: the sandbox root is read-only
@@ -287,7 +332,7 @@ def build_sandbox_backend(
         # with no sandbox at all, so it could not see findings stored there.
         FINDINGS_PREFIX: FindingsStateBackend(),
     }
-    if get_filesystem() is not None:
+    if get_filesystem() is not None and sandbox_settings().opensandbox is None:
         routes["/workspace/"] = ConversationBackend(writable=True)
         routes["/inputs/"] = ConversationBackend(root="/inputs")
     if repo_cache_root is not None:

@@ -117,10 +117,16 @@ def client(monkeypatch, user_id, request, tmp_path):
         monkeypatch.setattr(service, "_filesystem", filesystem)
         registry_module.register_agent_factory(SIMULATOR, _filesystem_agent_factory, set_as_default=True)
     upload_policy = None
-    if getattr(request, "param", None) == "tiff":
+    conversion = None
+    if getattr(request, "param", None) in {"tiff", "analysis"}:
         from deepagents.middleware.filesystem import FilesystemState
         from juena_core.schema.upload_limits import UploadPolicy
-        upload_policy = UploadPolicy(binary_suffixes=frozenset({".tif", ".tiff"}), max_binary_bytes=64 * 1024**2, max_total_bytes=96 * 1024**2)
+        formats = {".tif", ".tiff"}
+        if request.param == "analysis":
+            from juena_core.server.chat.pdf_conversion import PdfConversion
+            formats.add(".pdf")
+            conversion = PdfConversion(lambda raw, name: "converted text", timeout_seconds=5)
+        upload_policy = UploadPolicy(binary_suffixes=frozenset(formats), max_binary_bytes=64 * 1024**2, max_total_bytes=96 * 1024**2)
         async def binary_factory(provider, model):
             graph = StateGraph(FilesystemState)
             graph.add_node("noop", _noop)
@@ -131,7 +137,10 @@ def client(monkeypatch, user_id, request, tmp_path):
     if getattr(request, "param", None) == "levels":
         _SEEN_LEVELS.clear()
         registry_module.register_agent_factory(SIMULATOR, _level_agent_factory, set_as_default=True)
-    app = create_app(principal=local_principal(user_id=user_id), title="test-app", filesystem=filesystem, upload_policy=upload_policy)
+    from juena_core.server.api.endpoints import ThreadWorkspace
+    analysis = getattr(request, "param", None) == "analysis"
+    app = create_app(principal=local_principal(user_id=user_id), title="test-app", filesystem=filesystem,
+                     upload_policy=upload_policy, pdf_conversion=conversion, run_controls=analysis, workspace=ThreadWorkspace(analysis=analysis))
     with TestClient(app) as running:
         yield running
 
@@ -755,3 +764,40 @@ def test_an_unknown_level_is_refused_and_an_omitted_one_means_none(client) -> No
     response = client.post("/stream_with_files", data={"thread_id": thread_id, "message": "go", "level": " "})
     assert response.status_code == 200, response.text
     assert _SEEN_LEVELS == [None]
+
+
+@pytest.mark.parametrize("client", ["analysis"], indirect=True)
+def test_foreground_grants_current_uploads_and_explicit_revisions(client):
+    import hashlib
+    import json
+    pytest.importorskip("opensandbox")
+    thread_id = _create_chat(client, SIMULATOR)
+    data = {"thread_id": thread_id, "message": "Compare files"}
+    first = client.post("/stream_with_files", data=data, files={"attachments": ("a.dat", b"raw", "text/plain")})
+
+    def grants(response):
+        frames = [json.loads(line[6:]) for line in response.text.splitlines()
+                  if line.startswith("data: {")]
+        assert not any(f["type"] == "error" for f in frames), frames
+        return next(f["files"] for f in frames if f["type"] == "analysis_files")
+
+    expected = {"/workspace/uploads/a.dat": hashlib.sha256(b"raw").hexdigest()}
+    assert grants(first) == expected
+    assert grants(client.post("/stream", json=data)) == {}
+    path, revision = next(iter(expected.items()))
+    selection = client.get(f"/threads/{thread_id}/filesystem/analysis-file", params={"path": path}).json()
+    assert selection == {"path": path, "revision": revision}
+    assert grants(client.post("/stream", json={**data, "selected_files": [selection]})) == expected
+    second = client.post("/stream_with_files", data={**data, "selected_files": json.dumps([selection])},
+                         files={"attachments": ("b.dat", b"new", "text/plain")})
+    assert grants(second) == {**expected, "/workspace/uploads/b.dat": hashlib.sha256(b"new").hexdigest()}
+    stale = client.post("/stream", json={**data, "selected_files": [{"path": path, "revision": "0"*64}]})
+    assert "Selected file changed" in stale.text
+    from pdf_samples import text_pdf
+    paper = text_pdf(["Neutron scattering"])
+    pdf = client.post("/stream_with_files", data=data, files={"attachments": ("paper.pdf", paper, "application/pdf")})
+    assert grants(pdf) == {
+        "/workspace/uploads/paper.pdf": hashlib.sha256(paper).hexdigest(),
+        "/workspace/uploads/paper.pdf.md": hashlib.sha256(b"converted text").hexdigest(),
+    }
+    assert grants(client.post("/stream", json=data)) == {}

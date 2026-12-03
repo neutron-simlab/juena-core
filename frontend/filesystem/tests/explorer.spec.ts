@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { createHash } from 'node:crypto';
 const api = 'http://127.0.0.1:19621';
 const panel = (page: Page) => page.getByRole('region', { name: 'Conversation files', exact: true });
 const entry = (page: Page, path: string) => panel(page).locator(`button.entry[title="${path}"]`);
@@ -29,6 +30,19 @@ test.beforeEach(async ({ page, context }) => {
   await expect(panel(page).getByText('View options', { exact: true })).toHaveCount(0);
   await entry(page, '/workspace').click();
   await expect(entry(page, '/workspace/analysis.py')).toBeVisible();
+});
+
+test('analysis selection carries the saved revision only in its conversation', async ({ page }) => {
+  await entry(page, '/workspace/analysis.py').click();
+  await panel(page).getByRole('button', { name: 'Use in analysis' }).click();
+  const revision = createHash('sha256').update("value = 'one'\n").digest('hex');
+  const selection = page.getByText('Selected /workspace/analysis.py at ' + revision, { exact: true });
+  await expect(selection).toBeVisible();
+  await expect(page.getByPlaceholder('Message')).toBeEmpty();
+  await choose(page, 'two');
+  await expect(selection).toHaveCount(0);
+  await choose(page, 'one');
+  await expect(selection).toBeVisible();
 });
 
 test('uncached navigation and composer handoff during SSE, then completion refresh', async ({ page }) => {

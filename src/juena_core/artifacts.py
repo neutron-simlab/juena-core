@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from copy import deepcopy
 import base64
 import hashlib
 import io
@@ -13,7 +15,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from PIL import Image
 
@@ -318,6 +320,29 @@ class ArtifactStore:
     def _content_path(self, user_id: str, artifact_id: str) -> Path:
         return self._user_root(user_id) / f"{artifact_id}.bin"
 
+    def discard_unpublished(self, user_id: str, identifier: UUID) -> None:
+        """Remove crash debris for an ID reserved in the publication journal."""
+        with self._lock:
+            for path in (self._metadata_path(user_id, str(identifier)), self._content_path(user_id, str(identifier))):
+                path.unlink(missing_ok=True)
+                path.with_suffix(path.suffix + ".tmp").unlink(missing_ok=True)
+
+    @contextmanager
+    def publication(self, user_id: str, thread_id: str, artifact_ids: list[UUID]):
+        """Expose new artifact events together, restoring the turn on failure."""
+        key = (user_id, thread_id)
+        with self._lock:
+            pending = deepcopy(self._pending_message.get(key, _PendingTurn()))
+            events = list(self._pending_events.get(key, []))
+            try:
+                yield
+            except BaseException:
+                self._pending_message[key] = pending
+                self._pending_events[key] = events
+                for identifier in artifact_ids:
+                    self.discard_unpublished(user_id, identifier)
+                raise
+
     def register_artifact(
         self,
         *,
@@ -331,6 +356,7 @@ class ArtifactStore:
         workspace_path: str | None = None,
         group_id: str | None = None,
         group_label: str | None = None,
+        identifier: UUID | None = None,
     ) -> ArtifactRef:
         """Validate and save a generated file, and queue it for this turn.
 
@@ -356,7 +382,7 @@ class ArtifactStore:
             ValueError: The file type, content or size is not allowed, or the
                 turn has no room left for it.
         """
-        artifact_id = str(uuid4())
+        artifact_id = str(identifier or uuid4())
         safe_filename = self._safe_filename(filename)
         mime_type, kind, width, height = self._validate_artifact(safe_filename, content)
         created_at = datetime.now(timezone.utc).isoformat()

@@ -42,7 +42,7 @@ from juena_core.config import settings
 from juena_core.log import get_logger
 from juena_core.schema.interrupts import ClarificationResumeInput
 from juena_core.schema.llm_models import Provider
-from juena_core.schema.server import StreamInput, ThinkingLevel
+from juena_core.schema.server import AnalysisFile, StreamInput, ThinkingLevel
 from juena_core.schema.upload_limits import UploadPolicy
 from juena_core.server.agent.input_handler import AgentInputHandler
 from juena_core.server.agent.registry import get_agent, get_default_agent
@@ -98,12 +98,14 @@ class ThreadWorkspace:
 
     Attributes:
         stage: ``(user_id, thread_id, files) -> None``, awaited before each run.
+        analysis: Bind selected file revisions to a foreground OpenSandbox run.
         delete: ``(user_id, thread_id) -> None``, awaited when a thread is
             deleted.
     """
 
     stage: Callable[..., Awaitable[None]] | None = None
     delete: Callable[..., Awaitable[None]] | None = None
+    analysis: bool = False
 
 
 class ThreadActivity:
@@ -348,13 +350,27 @@ def build_api_router(
         control = runs.create(thread_id=thread_id, user_id=user_id)
         control.state = "preparing"
 
+        async def release_after_recovery():
+            # The database reconciler independently destroys uncertain creates.
+            # Keep the existing thread lease until it confirms this exact run.
+            while True:
+                await asyncio.sleep(5)
+                try:
+                    if control.operations == 0 and await asyncio.to_thread(control.analysis_run.admission_released):
+                        _release_run(thread_id, lease)
+                        return
+                except Exception:
+                    logger.exception("Waiting for OpenSandbox cleanup run=%s", control.id)
+
         def release():
-            if not control.cleanup_failed:
+            if control.cleanup_failed and control.provider_cleanup_pending:
+                control.task = asyncio.create_task(release_after_recovery())
+            elif not control.cleanup_failed:
                 _release_run(thread_id, lease)
 
         return AgentStreamResponse(
             source_factory(control), control=control, on_close=release,
-            cleanup_seconds=25,
+            cleanup_seconds=110 if workspace.analysis else 25,
         )
 
     async def _stream_agent_payloads(
@@ -482,6 +498,7 @@ def build_api_router(
         provider: str | None,
         model: str | None,
         attachments: Sequence[UploadFile] | None = None,
+        selected_files: list[AnalysisFile] | None = None,
         control: Any = None,
         level: str | None = None,
     ) -> PreparedAgentInvocation:
@@ -532,10 +549,29 @@ def build_api_router(
                 files=(prepared.workspace_files or {}) if prepared is not None else {},
             )
 
+        override = prepared.message_override if prepared else message
+        if workspace.analysis:
+            from juena_core.sandbox.opensandbox_run import OpenSandboxRun
+            from juena_core.sandbox.selection import snapshot
+            if control is None or filesystem is None:
+                raise ValueError("Analysis requires an authenticated foreground run")
+            files = filesystem.for_thread(user_id, run.thread_id)
+            uploads = []
+            for attachment in prepared.attachments if prepared else ():
+                uploads.append(attachment.staged_path)
+                if attachment.markdown_path:
+                    uploads.append(attachment.markdown_path)
+            revisions = await asyncio.to_thread(snapshot, files, selected_files or [], uploads)
+            control.analysis_run = OpenSandboxRun(control, files, revisions)
+            if revisions:
+                override += "\n\nRead-only analysis inputs (exact paths): " + json.dumps(list(revisions))
+        elif selected_files:
+            raise ValueError("File selection is unavailable for this application")
+
         kwargs = {
             "input": AgentInputHandler.build_input(
                 message,
-                message_override=(prepared.message_override if prepared is not None else None),
+                message_override=override,
                 initial_files=(
                     (prepared.files_update or None) if prepared is not None else None
                 ),
@@ -544,6 +580,12 @@ def build_api_router(
             "config": run.config,
             "context": run.context,
         }
+        if workspace.analysis:
+            # Only the API builds this human turn. Persist the grant across a
+            # clarification and expose its exact revisions to the user's composer.
+            kwargs["input"]["messages"][0].additional_kwargs["analysis_files"] = revisions
+            if control.notify:
+                control.notify({"type": "analysis_files", "thread_id": run.thread_id, "files": revisions})
         if control is not None:
             control.check()
             control.agent, control.config = agent, run.config
@@ -587,6 +629,7 @@ def build_api_router(
                 provider=provider,
                 model=model,
                 attachments=attachments,
+                selected_files=user_input.selected_files,
                 control=control,
                 level=user_input.level,
             )
@@ -670,6 +713,11 @@ def build_api_router(
                 control.check()
                 control.state = "running"
                 control.emit()
+            if workspace.analysis:
+                from juena_core.sandbox.opensandbox_run import OpenSandboxRun
+                grants = next((msg.additional_kwargs.get("analysis_files", {}) for msg in reversed(snapshot.values.get("messages", []))
+                               if getattr(msg, "type", None) == "human" and "steering" not in msg.additional_kwargs), {})
+                control.analysis_run = OpenSandboxRun(control, filesystem.for_thread(authenticated_user_id, payload.thread_id), grants)
             command = await build_resume_command(
                 agent=agent,
                 config=run.config,
@@ -747,13 +795,19 @@ def build_api_router(
         provider: str | None = Form(None),
         model: str | None = Form(None),
         level: str | None = Form(None),
+        selected_files: str | None = Form(None),
         attachments: list[UploadFile] | None = File(default=None),
         user: Principal = Depends(principal),
         session: AsyncSession = Depends(get_db_session),
     ) -> EventSourceResponse:
         """Stream an agent response from multipart form data and validated attachments."""
 
-        user_input = StreamInput(message=message, thread_id=_form_field(thread_id))
+        try:
+            raw_selection = _form_field(selected_files)
+            user_input = StreamInput(message=message, thread_id=_form_field(thread_id),
+                                     selected_files=json.loads(raw_selection) if raw_selection else None)
+        except ValueError as exc:
+            raise HTTPException(422, "Invalid selected file revisions") from exc
         if (provider_value := _form_field(provider)) is not None:
             try:
                 user_input.provider = Provider(provider_value)
