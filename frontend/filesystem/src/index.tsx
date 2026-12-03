@@ -6,7 +6,7 @@ import { MarkdownPreview } from './Markdown';
 import { ApiError, basename, cache, dirty, fileUrl, getStore, parent, request, type Data, type Draft, type Page, type Preview, type View } from './state';
 import './style.css';
 
-type Bridge = { publish: (view: View) => void; ask: (path: string) => void; authLost: () => void };
+type Bridge = { publish: (view: View) => void; ask: (path: string, revision?: string) => void; authLost: () => void };
 function Explorer({ data, publish, ask, authLost }: { data: Data } & Bridge) {
   const store = getStore(data);
   const [view, setView] = useState(store.view);
@@ -227,6 +227,14 @@ function Explorer({ data, publish, ask, authLost }: { data: Data } & Bridge) {
             {dirty(view.draft) && <button disabled={saving} onClick={() => update({ draft: { ...view.draft!, text: view.draft!.preview.text } })}>Discard</button>}
             <button disabled={saving} onClick={() => guard(() => { update({ draft: null }); store.previews.delete(filePath); setReload(value => value + 1); })}>Reload file</button>
             <button onClick={() => void download()}>Download</button>
+            {data.analysis && filePath.startsWith('/workspace/') && !filePath.split('/').some(part => part.startsWith('.')) && <button disabled={!preview || dirty(view.draft) || saving} onClick={async () => {
+              try {
+                const response = await request(data, fileUrl(data, '/analysis-file?path=' + encodeURIComponent(filePath)));
+                const selection = await response.json();
+                ask(selection.path, selection.revision);
+                setQueued('Selected for analysis.');
+              } catch (error) { fail(error, setFileNotice); }
+            }}>Use in analysis</button>}
             <button disabled={!preview || dirty(view.draft) || saving} onClick={() => { ask(filePath); setQueued('Path queued for your next message.'); }}>Ask about this file</button>
           </div>
           {queued && <p className="notice" role="status">{queued}</p>}
@@ -258,6 +266,6 @@ export default function render({ data, parentElement, setStateValue, setTriggerV
   root.render(<Explorer key={`${props.sessionScope}:${props.threadId}`} data={props}
     publish={view => setStateValue('view', view)}
     authLost={() => setTriggerValue('auth_lost', true)}
-    ask={path => setStateValue('ask', { id: crypto.randomUUID(), thread_id: props.threadId, path })} />);
+    ask={(path, revision) => setStateValue('ask', { id: crypto.randomUUID(), thread_id: props.threadId, path, revision })} />);
   return () => { root.unmount(); host.remove(); mounts.delete(parentElement); };
 }

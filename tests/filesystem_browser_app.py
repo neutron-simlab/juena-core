@@ -21,10 +21,12 @@ with st.sidebar:
 chat, files = st.columns([4, 1], gap="medium")
 with files:
     render_filesystem(api_url=API, thread_id=st.session_state.thread_id,
-                      session_scope=st.session_state.scope,
+                      session_scope=st.session_state.scope, analysis=True,
                       refresh_generation=st.session_state.get("filesystem_refresh", {}).get(st.session_state.thread_id, 0))
 with chat:
     st.title("Streaming explorer test")
+    for path, digest in st.session_state.get("analysis_selection", {}).get(chosen, {}).items():
+        st.caption(f"Selected {path} at {digest}")
     for message in st.session_state.messages:
         st.write(message.content)
     event = st.session_state.pop("filesystem_mention", None)

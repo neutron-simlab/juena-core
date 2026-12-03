@@ -3,7 +3,7 @@ export type Page = { path: string; entries: Entry[]; next_offset: number | null 
 export type Preview = { path: string; text: string; size: number; modified_at?: string; editable: boolean; is_text: boolean; truncated: boolean; revision: string | null };
 export type Draft = { preview: Preview; text: string };
 export type View = { cwd: string; history: string[]; offset: number; collapsed: boolean; draft: Draft | null };
-export type Data = { apiUrl: string; threadId: string; sessionScope: string; refreshGeneration: number; initialView?: View };
+export type Data = { analysis?: boolean; apiUrl: string; threadId: string; sessionScope: string; refreshGeneration: number; initialView?: View };
 export type Cached<T> = { value: T; time: string };
 export type Store = { view: View; directories: Map<string, Cached<Page>>; previews: Map<string, Cached<Preview>>; images: Map<string, Cached<Blob>>; generation: number };
 
