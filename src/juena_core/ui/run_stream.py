@@ -25,9 +25,6 @@ __all__ = [
     "start_resume",
 ]
 
-#: Events that change which files a chat gives to analysis.
-SELECTION_EVENTS = ("analysis_files", "analysis_files_stale")
-
 
 @dataclass
 class LiveView:
@@ -76,9 +73,6 @@ class StreamController:
         self.view = LiveView()
         self.error: str | None = None
         self.closed = threading.Event()
-        # Kept apart from the buffer, which is dropped when the chat switches:
-        # an accepted upload must still reach its chat's selection.
-        self.selection_events: list[dict] = []
 
     @property
     def active(self):
@@ -89,30 +83,13 @@ class StreamController:
     def push(self, chunk):
         """Buffer one event, remembering the latest run snapshot.
 
-        The server's file acknowledgements are set aside for
-        ``take_selection_events`` instead of the buffer.
-
         Args:
             chunk: One streamed event.
         """
         with self.lock:
-            if isinstance(chunk, dict) and chunk.get("type") in SELECTION_EVENTS:
-                self.selection_events.append(chunk)
-                return
             if isinstance(chunk, dict) and chunk.get("type") == "run":
                 self.run = chunk
             self.buffer.append(chunk)
-
-    def take_selection_events(self):
-        """Take the file acknowledgements received so far, once.
-
-        Returns:
-            The ``analysis_files`` and ``analysis_files_stale`` events, oldest
-            first. Each names its own chat, which may no longer be shown.
-        """
-        with self.lock:
-            events, self.selection_events = self.selection_events, []
-            return events
 
     def drain(self):
         """Take available events without blocking the page on the network.
@@ -214,8 +191,6 @@ def start_response(message, *, attachments=None):
     """
     client = st.session_state.client
     controller = get_stream_controller()
-    selection = st.session_state.get("analysis_selection", {}).get(st.session_state.thread_id, {})
-    options = {"selected_files": [{"path": p, "revision": rev} for p, rev in selection.items()]} if selection else {}
     chunks = client.astream(
         message,
         st.session_state.selected_model,
@@ -223,7 +198,6 @@ def start_response(message, *, attachments=None):
         st.session_state.thread_id,
         attachments,
         level=st.session_state.get("selected_level"),
-        **options,
     )
     controller.start(st.session_state.thread_id, chunks)
     st.rerun()

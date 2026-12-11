@@ -3,9 +3,8 @@ export type Page = { path: string; entries: Entry[]; next_offset: number | null 
 export type Preview = { path: string; text: string; size: number; modified_at?: string; editable: boolean; is_text: boolean; truncated: boolean; revision: string | null };
 export type Draft = { preview: Preview; text: string };
 export type View = { cwd: string; history: string[]; offset: number; collapsed: boolean; draft: Draft | null };
-// `composer` drives the chat input's @ picker: off during a response, and
-// the paths already selected for analysis, which it leaves out.
-export type Data = { analysis?: boolean; composer?: { enabled: boolean; selected: string[] }; apiUrl: string; threadId: string; sessionScope: string; refreshGeneration: number; initialView?: View };
+// `composer` drives the chat input's @ picker, which is off during a response.
+export type Data = { composer?: { enabled: boolean }; apiUrl: string; threadId: string; sessionScope: string; refreshGeneration: number; initialView?: View };
 export type Cached<T> = { value: T; time: string };
 export type Store = { view: View; directories: Map<string, Cached<Page>>; previews: Map<string, Cached<Preview>>; images: Map<string, Cached<Blob>>; generation: number };
 

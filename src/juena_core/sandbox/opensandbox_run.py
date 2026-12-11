@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import shlex
 import shutil
@@ -21,6 +22,7 @@ from juena_core.sandbox.config import sandbox_settings
 from juena_core.sandbox.jobs import database_url
 from juena_core.sandbox.selection import (
     MAX_SELECTED_BYTES,
+    UPLOADS,
     read_selection,
     selected_path,
 )
@@ -154,10 +156,19 @@ def recover_runs():
 class OpenSandboxRun:
     """Own the provider sandbox, database admission and staged input copies."""
 
-    def __init__(self, control, files, revisions):
+    def __init__(self, control, files, inputs):
+        """Prepare a run that stages its inputs only when a tool first needs them.
+
+        Args:
+            control: The foreground run.
+            files: The thread's conversation filesystem.
+            inputs: ``{path, required, revision?}`` from
+                :func:`~juena_core.sandbox.selection.stored_inputs`.
+        """
         self.control = control
         self.files = files
-        self.revisions = revisions
+        self.inputs = {item["path"]: item for item in inputs}
+        self.skipped = []
         self.lock = threading.Lock()
         self.sandbox = None
         self.db = None
@@ -207,27 +218,53 @@ class OpenSandboxRun:
         try:
             root = provider.staging_root / key
             root.mkdir(mode=0o750)
-            volumes = []
+            # Directories stay writable by their owner so cleanup can remove
+            # them; the guest mounts are what make the inputs read-only.
+            uploads = root / "uploads"
+            uploads.mkdir()
+            uploads.chmod(0o755)
+            volumes = [
+                Volume(
+                    name="uploads",
+                    host=Host(path=str(provider.host_staging_root / key / "uploads")),
+                    mount_path=UPLOADS,
+                    read_only=True,
+                )
+            ]
             remaining = MAX_SELECTED_BYTES
             with self.files.guard(shared=True):
-                for index, (path, expected) in enumerate(self.revisions.items()):
+                for index, (path, item) in enumerate(self.inputs.items()):
                     self.control.check()
-                    data, revision = read_selection(self.files, path, remaining)
-                    if revision != expected:
-                        raise ValueError(f"Selected file changed. Select it again: {path}")
+                    try:
+                        data, revision = read_selection(self.files, path, remaining)
+                        if item.get("revision") not in (None, revision):
+                            raise ValueError(f"{path} changed after it was chosen for analysis")
+                    except ValueError as exc:
+                        if item["required"]:
+                            self.control.stop(failure=f"Analysis stopped: {exc}.")
+                            raise asyncio.CancelledError from exc
+                        self.skipped.append(str(exc))
+                        continue
                     remaining -= len(data)
-                    name = f"input-{index}"
-                    target = root / name
+                    if path.startswith(UPLOADS + "/"):
+                        target = uploads / path[len(UPLOADS) + 1 :]
+                        for folder in reversed(target.relative_to(uploads).parents[:-1]):
+                            if not (uploads / folder).exists():
+                                (uploads / folder).mkdir()
+                                (uploads / folder).chmod(0o755)
+                    else:
+                        name = f"input-{index}"
+                        target = root / name
+                        volumes.append(
+                            Volume(
+                                name=name,
+                                host=Host(path=str(provider.host_staging_root / key / name)),
+                                mount_path=path,
+                                read_only=True,
+                            )
+                        )
                     target.write_bytes(data)
                     target.chmod(0o444)
-                    volumes.append(
-                        Volume(
-                            name=name,
-                            host=Host(path=str(provider.host_staging_root / key / name)),
-                            mount_path=path,
-                            read_only=True,
-                        )
-                    )
             self.control.check()
             attempted = True
             self.sandbox = SandboxSync.create(
@@ -277,6 +314,11 @@ class OpenSandboxRun:
             except Exception:
                 self.unusable = True
                 raise
+
+    def skipped_note(self):
+        """Return, once, which automatic inputs could not be staged."""
+        note, self.skipped = self.skipped, []
+        return f"Not staged for this analysis: {'; '.join(note)}." if note else ""
 
     def admission_released(self):
         """Whether the reconciler has confirmed cleanup and released this slot."""

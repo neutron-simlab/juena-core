@@ -267,12 +267,16 @@ def build_inputs_manifest(
 
     summary = pasted_context.user_goal if pasted_context and pasted_context.user_goal else raw_message
     lines: list[str] = []
+    # Agents cannot read the manifest under `/inputs` once uploads live in
+    # the conversation workspace; they list the folder instead.
+    in_state = uploads_prefix == UPLOADS_PREFIX
 
     if has_thread_uploads:
         lines.extend(
             [
                 "Persistent uploaded files for this chat are available under `/inputs/uploads/`.",
-                f"Inspect `{UPLOADS_MANIFEST_PATH}` to see every upload in this thread.",
+                f"Inspect `{UPLOADS_MANIFEST_PATH}` to see every upload in this thread."
+                if in_state else "List `/inputs/uploads/` to see every upload in this chat.",
             ]
         )
 
@@ -290,7 +294,7 @@ def build_inputs_manifest(
 
     lines.extend(["", f"User request: {_compact_summary(summary)}"])
 
-    if has_thread_uploads:
+    if has_thread_uploads and in_state:
         lines.extend(["", "Persistent files:", f"- {UPLOADS_MANIFEST_PATH}"])
 
     if attachments or pasted_context is not None:

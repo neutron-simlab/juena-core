@@ -34,7 +34,6 @@ import streamlit as st
 from juena_core.clients.base import AgentClientError
 from juena_core.schema.interrupts import CLARIFICATION_KIND
 from juena_core.schema.server import ChatMessage
-from juena_core.ui.filesystem import apply_selection_events
 from juena_core.ui.run_stream import get_stream_controller, start_resume
 from juena_core.ui.components import (
     activity_line,
@@ -1081,14 +1080,10 @@ def update_instruction_messages(snapshot):
 def render_running_response(*, custom_status=None):
     """Mount only while a reader exists; the fragment never waits on HTTP.
 
-    First, on every full run, the server's file acknowledgements are applied
-    to their own chats, including a chat the user has just switched away from.
-
     Args:
         custom_status: Renderers for the application's own status events, by type.
     """
     controller = get_stream_controller()
-    apply_selection_events(controller)
     if (
         controller.thread is not None
         and controller.thread_id == st.session_state.thread_id
