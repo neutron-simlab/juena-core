@@ -19,7 +19,7 @@ from juena_core.artifacts import ArtifactStore
 from juena_core.filesystem.service import ConversationFilesystem
 from juena_core.filesystem.storage import WorkspaceStore
 from juena_core.sandbox import config as sandbox_config
-from juena_core.sandbox.selection import read_selection, snapshot
+from juena_core.sandbox.selection import SelectionChanged, read_selection, snapshot
 from juena_core.schema.server import AnalysisFile
 from juena_core.server.run_control import RunControl
 
@@ -54,6 +54,38 @@ def test_selection_defaults_to_this_turn_and_rejects_stale_or_private_inputs(fs)
             read_selection(files, path)
     with pytest.raises(ValueError):
         read_selection(fs.for_thread("other-user", "thread"), first)
+
+
+def test_a_stale_selection_reports_every_changed_file_and_the_saved_uploads(fs, monkeypatch):
+    files = fs.for_thread("user", "thread")
+    files.ensure()
+    scan, fit, gone = "/workspace/scan.csv", "/workspace/fit.py", "/workspace/old.csv"
+    upload = "/workspace/uploads/background.csv"
+    for path in (scan, fit, gone, upload):
+        files.store.put(files.workspace_id, path, path.encode(), create=True)
+    selected = [AnalysisFile(path=path, revision=read_selection(files, path)[1]) for path in (scan, fit, gone)]
+    files.store.put(files.workspace_id, scan, b"1\n2\n9\n")
+    files.store.put(files.workspace_id, fit, b"edited")
+    files.path(gone).unlink()
+
+    with pytest.raises(SelectionChanged) as caught:
+        snapshot(files, selected, [upload])
+
+    digest = lambda data: hashlib.sha256(data).hexdigest()
+    assert caught.value.changed == [scan, fit, gone]
+    assert caught.value.files == {upload: digest(upload.encode()), scan: digest(b"1\n2\n9\n"),
+                                  fit: digest(b"edited"), gone: None}
+    assert str(caught.value) == ("Selected files changed. Select them again: /workspace/scan.csv, "
+                                 "/workspace/fit.py. Selected file is unavailable: /workspace/old.csv")
+    # Limits are still plain errors, reported before any file is read.
+    monkeypatch.setattr("juena_core.sandbox.selection.MAX_SELECTED_FILES", 1)
+    with pytest.raises(ValueError, match="Too many") as limited:
+        snapshot(files, [], [scan, fit])
+    assert not isinstance(limited.value, SelectionChanged)
+    # A missing upload is not the user's stale choice.
+    with pytest.raises(ValueError, match="unavailable") as missing:
+        snapshot(files, [], [gone])
+    assert not isinstance(missing.value, SelectionChanged)
 
 
 @pytest.fixture

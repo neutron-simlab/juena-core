@@ -314,3 +314,46 @@ test('typing a large draft stays in the browser without Streamlit updates', asyn
   await choose(page, 'one');
   await expect.poll(() => value(page)).toBe('x'.repeat(700000));
 });
+
+test.describe('@ picker in the message box', () => {
+  const message = (page: Page) => page.getByPlaceholder('Message');
+  const option = (page: Page, name: string) => page.getByRole('option', { name: new RegExp('^' + name) });
+  const selected = (page: Page, path: string, content: string) =>
+    page.getByText(`Selected ${path} at ${createHash('sha256').update(content).digest('hex')}`, { exact: true });
+
+  test('Tab and a click choose a file without sending the message', async ({ page }) => {
+    await message(page).fill('see ');
+    await message(page).press('End');
+    await message(page).pressSequentially('@analysis');
+    await expect(option(page, 'analysis.py')).toBeVisible();
+    await expect(message(page)).toHaveAttribute('aria-activedescendant', /.+/);
+    await message(page).press('Tab');
+    await expect(selected(page, '/workspace/analysis.py', "value = 'one'\n")).toBeVisible();
+    await expect(message(page)).toHaveValue('see ');
+    await message(page).pressSequentially('@report');
+    await option(page, 'report.md').click();
+    await expect(page.getByText(/^Selected \/workspace\/report\.md at [0-9a-f]{64}$/)).toBeVisible();
+    await expect(message(page)).toHaveValue('see ');
+    await expect(page.getByRole('listbox')).toHaveCount(0);
+    expect((await stats(page)).started).toBe(0);
+  });
+
+  test('Escape closes the list, then Enter sends', async ({ page }) => {
+    await message(page).pressSequentially('@analysis');
+    await expect(option(page, 'analysis.py')).toBeVisible();
+    await message(page).press('Escape');
+    await expect(page.getByRole('listbox')).toHaveCount(0);
+    await message(page).press('Enter');
+    await expect.poll(async () => (await stats(page)).started).toBe(1);
+    await expect(page.getByText(/^Selected \/workspace\/analysis\.py/)).toHaveCount(0);
+  });
+
+  test('selected files are left out before the eight shown are chosen', async ({ page }) => {
+    await page.getByRole('button', { name: 'Select eight' }).click();
+    await expect(page.getByText(/^Selected \/workspace\/many\//)).toHaveCount(8);
+    await message(page).pressSequentially('@file_00');
+    await expect(option(page, 'file_008.txt')).toBeVisible();
+    await expect(option(page, 'file_009.txt')).toBeVisible();
+    await expect(page.getByRole('option')).toHaveCount(2);
+  });
+});

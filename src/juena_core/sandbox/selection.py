@@ -4,7 +4,7 @@ from hashlib import sha256
 
 from juena_core.filesystem.storage import assert_safe_path
 
-__all__ = ["read_selection", "snapshot", "selected_path"]
+__all__ = ["SelectionChanged", "read_selection", "snapshot", "selected_path"]
 
 MAX_SELECTED_FILES = 16
 MAX_SELECTED_BYTES = 96 * 1024**2
@@ -37,20 +37,55 @@ def read_selection(files, path: str, remaining: int = MAX_FILE_BYTES) -> tuple[b
     return data, sha256(data).hexdigest()
 
 
+class SelectionChanged(ValueError):
+    """Selected files changed or disappeared after they were selected.
+
+    Raised only after every file was read, so one answer can name them all.
+
+    Attributes:
+        files: The current revision of every selected and uploaded file, or
+            None for a selected file that is gone.
+        changed: The selected paths whose revision no longer matches.
+    """
+
+    def __init__(self, files: dict[str, str | None], changed: list[str]) -> None:
+        stale = [path for path in changed if files[path] is not None]
+        gone = [path for path in changed if files[path] is None]
+        parts = []
+        if stale:
+            many = len(stale) > 1
+            parts.append(f"Selected file{'s' if many else ''} changed. "
+                         f"Select {'them' if many else 'it'} again: {', '.join(stale)}")
+        if gone:
+            parts.append(f"Selected file is unavailable: {', '.join(gone)}")
+        super().__init__(". ".join(parts))
+        self.files, self.changed = files, changed
+
+
 def snapshot(files, selected, uploads) -> dict[str, str]:
-    revisions = dict.fromkeys(uploads)
+    expected = dict.fromkeys(uploads)
     for item in selected:
-        if revisions.get(item.path) not in (None, item.revision):
+        if expected.get(item.path) not in (None, item.revision):
             raise ValueError("Conflicting revisions for one selected file")
-        revisions[item.path] = item.revision
-    if len(revisions) > MAX_SELECTED_FILES:
+        expected[item.path] = item.revision
+    if len(expected) > MAX_SELECTED_FILES:
         raise ValueError("Too many files selected for analysis")
+    revisions: dict[str, str | None] = {}
     remaining = MAX_SELECTED_BYTES
     with files.guard(shared=True):
-        for path, expected in revisions.items():
-            content, revision = read_selection(files, path, remaining)
-            if expected is not None and revision != expected:
-                raise ValueError(f"Selected file changed. Select it again: {path}")
-            revisions[path] = revision
+        for path, wanted in expected.items():
+            try:
+                content, revisions[path] = read_selection(files, path, remaining)
+            except ValueError as exc:
+                # read_selection reports a missing file as a ValueError from
+                # FileNotFoundError. A missing upload is still a plain error.
+                if wanted is None or not isinstance(exc.__cause__, FileNotFoundError):
+                    raise
+                revisions[path] = None
+                continue
             remaining -= len(content)
+    changed = [path for path, wanted in expected.items()
+               if wanted is not None and revisions[path] != wanted]
+    if changed:
+        raise SelectionChanged(revisions, changed)
     return revisions

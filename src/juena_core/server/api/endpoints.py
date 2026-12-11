@@ -552,7 +552,7 @@ def build_api_router(
         override = prepared.message_override if prepared else message
         if workspace.analysis:
             from juena_core.sandbox.opensandbox_run import OpenSandboxRun
-            from juena_core.sandbox.selection import snapshot
+            from juena_core.sandbox.selection import SelectionChanged, snapshot
             if control is None or filesystem is None:
                 raise ValueError("Analysis requires an authenticated foreground run")
             files = filesystem.for_thread(user_id, run.thread_id)
@@ -561,7 +561,16 @@ def build_api_router(
                 uploads.append(attachment.staged_path)
                 if attachment.markdown_path:
                     uploads.append(attachment.markdown_path)
-            revisions = await asyncio.to_thread(snapshot, files, selected_files or [], uploads)
+            try:
+                revisions = await asyncio.to_thread(snapshot, files, selected_files or [], uploads)
+            except SelectionChanged as exc:
+                # This turn's uploads are already saved. Report them, and the
+                # current revision of each changed file, so the composer can
+                # keep the uploads and offer the new versions for a retry.
+                if control.notify:
+                    control.notify({"type": "analysis_files_stale", "thread_id": run.thread_id,
+                                    "files": exc.files, "changed": exc.changed})
+                raise
             control.analysis_run = OpenSandboxRun(control, files, revisions)
             if revisions:
                 override += "\n\nRead-only analysis inputs (exact paths): " + json.dumps(list(revisions))

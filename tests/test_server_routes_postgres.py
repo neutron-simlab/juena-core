@@ -801,3 +801,44 @@ def test_foreground_grants_current_uploads_and_explicit_revisions(client):
         "/workspace/uploads/paper.pdf.md": hashlib.sha256(b"converted text").hexdigest(),
     }
     assert grants(client.post("/stream", json=data)) == {}
+
+
+@pytest.mark.parametrize("client", ["analysis"], indirect=True)
+def test_a_changed_selection_keeps_the_new_upload_for_a_retry_without_reuploading(client):
+    """scan.csv is selected, then edited; the next message also uploads background.csv."""
+    import hashlib
+    import json
+    pytest.importorskip("opensandbox")
+    thread_id = _create_chat(client, SIMULATOR)
+    data = {"thread_id": thread_id, "message": "Fit the scan"}
+    digest = lambda content: hashlib.sha256(content).hexdigest()
+
+    def frames(response):
+        return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+
+    scan, background = "/workspace/uploads/scan.csv", "/workspace/uploads/background.csv"
+    first = client.post("/stream_with_files", data=data, files={"attachments": ("scan.csv", b"1\n2\n3\n", "text/plain")})
+    old = next(f["files"] for f in frames(first) if f["type"] == "analysis_files")[scan]
+    saved = client.put(f"/threads/{thread_id}/filesystem/file", json={"path": scan, "text": "1\n2\n9\n", "revision": old})
+    assert saved.status_code == 200, saved.text
+    new = saved.json()["revision"]
+    assert new == digest(b"1\n2\n9\n") != old
+
+    refused = frames(client.post(
+        "/stream_with_files", data={**data, "selected_files": json.dumps([{"path": scan, "revision": old}])},
+        files={"attachments": ("background.csv", b"0\n", "text/plain")},
+    ))
+    kinds = [f["type"] for f in refused]
+    assert "analysis_files" not in kinds
+    assert kinds.index("analysis_files_stale") < kinds.index("error")
+    stale = refused[kinds.index("analysis_files_stale")]
+    assert stale == {"type": "analysis_files_stale", "thread_id": thread_id,
+                     "files": {background: digest(b"0\n"), scan: new}, "changed": [scan]}
+    assert refused[kinds.index("error")]["content"] == f"Selected file changed. Select it again: {scan}"
+
+    retry = frames(client.post("/stream", json={**data, "selected_files": [
+        {"path": scan, "revision": new}, {"path": background, "revision": digest(b"0\n")}]}))
+    assert not any(f["type"] == "error" for f in retry), retry
+    assert next(f["files"] for f in retry if f["type"] == "analysis_files") == {scan: new, background: digest(b"0\n")}
+    listing = client.get(f"/threads/{thread_id}/filesystem", params={"path": "/workspace/uploads"}).json()
+    assert sorted(entry["path"] for entry in listing["entries"]) == [background, scan]
