@@ -1,5 +1,4 @@
 import { test, expect, type Page } from '@playwright/test';
-import { createHash } from 'node:crypto';
 const api = 'http://127.0.0.1:19621';
 const panel = (page: Page) => page.getByRole('region', { name: 'Conversation files', exact: true });
 const entry = (page: Page, path: string) => panel(page).locator(`button.entry[title="${path}"]`);
@@ -30,19 +29,6 @@ test.beforeEach(async ({ page, context }) => {
   await expect(panel(page).getByText('View options', { exact: true })).toHaveCount(0);
   await entry(page, '/workspace').click();
   await expect(entry(page, '/workspace/analysis.py')).toBeVisible();
-});
-
-test('analysis selection carries the saved revision only in its conversation', async ({ page }) => {
-  await entry(page, '/workspace/analysis.py').click();
-  await panel(page).getByRole('button', { name: 'Use in analysis' }).click();
-  const revision = createHash('sha256').update("value = 'one'\n").digest('hex');
-  const selection = page.getByText('Selected /workspace/analysis.py at ' + revision, { exact: true });
-  await expect(selection).toBeVisible();
-  await expect(page.getByPlaceholder('Message')).toBeEmpty();
-  await choose(page, 'two');
-  await expect(selection).toHaveCount(0);
-  await choose(page, 'one');
-  await expect(selection).toBeVisible();
 });
 
 test('uncached navigation and composer handoff during SSE, then completion refresh', async ({ page }) => {
@@ -318,22 +304,18 @@ test('typing a large draft stays in the browser without Streamlit updates', asyn
 test.describe('@ picker in the message box', () => {
   const message = (page: Page) => page.getByPlaceholder('Message');
   const option = (page: Page, name: string) => page.getByRole('option', { name: new RegExp('^' + name) });
-  const selected = (page: Page, path: string, content: string) =>
-    page.getByText(`Selected ${path} at ${createHash('sha256').update(content).digest('hex')}`, { exact: true });
 
-  test('Tab and a click choose a file without sending the message', async ({ page }) => {
+  test('Tab and a click write the file into the message without sending it', async ({ page }) => {
     await message(page).fill('see ');
     await message(page).press('End');
     await message(page).pressSequentially('@analysis');
     await expect(option(page, 'analysis.py')).toBeVisible();
     await expect(message(page)).toHaveAttribute('aria-activedescendant', /.+/);
     await message(page).press('Tab');
-    await expect(selected(page, '/workspace/analysis.py', "value = 'one'\n")).toBeVisible();
-    await expect(message(page)).toHaveValue('see ');
+    await expect(message(page)).toHaveValue('see @/workspace/analysis.py ');
     await message(page).pressSequentially('@report');
     await option(page, 'report.md').click();
-    await expect(page.getByText(/^Selected \/workspace\/report\.md at [0-9a-f]{64}$/)).toBeVisible();
-    await expect(message(page)).toHaveValue('see ');
+    await expect(message(page)).toHaveValue('see @/workspace/analysis.py @/workspace/report.md ');
     await expect(page.getByRole('listbox')).toHaveCount(0);
     expect((await stats(page)).started).toBe(0);
   });
@@ -345,15 +327,21 @@ test.describe('@ picker in the message box', () => {
     await expect(page.getByRole('listbox')).toHaveCount(0);
     await message(page).press('Enter');
     await expect.poll(async () => (await stats(page)).started).toBe(1);
-    await expect(page.getByText(/^Selected \/workspace\/analysis\.py/)).toHaveCount(0);
   });
 
-  test('selected files are left out before the eight shown are chosen', async ({ page }) => {
-    await page.getByRole('button', { name: 'Select eight' }).click();
-    await expect(page.getByText(/^Selected \/workspace\/many\//)).toHaveCount(8);
-    await message(page).pressSequentially('@file_00');
-    await expect(option(page, 'file_008.txt')).toBeVisible();
-    await expect(option(page, 'file_009.txt')).toBeVisible();
-    await expect(page.getByRole('option')).toHaveCount(2);
+  test('each chosen file resolves on the server to exactly that file', async ({ page }) => {
+    await expect(panel(page).getByRole('button', { name: 'Use in analysis' })).toHaveCount(0);
+    await control(page, 'mentions');
+    for (const [query, path] of [['fit', '/workspace/fit.json'], ['fit', '/workspace/uploads/fit.json'],
+      ['fit', '/workspace/outputs/fit params.json'], ['scan', '/workspace/uploads/old/scan.csv']]) {
+      await message(page).fill('compare ');
+      await message(page).press('End');
+      await message(page).pressSequentially('@' + query);
+      await page.locator(`[role="option"][title="${path}"]`).click();
+      const text = await message(page).inputValue();
+      const resolved = await (await page.request.post(`${api}/test/resolve`, { data: { thread_id: 'one', message: text } })).json();
+      expect(resolved.named, text).toEqual([path]);
+    }
+    expect((await stats(page)).started).toBe(0);
   });
 });

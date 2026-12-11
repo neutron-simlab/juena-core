@@ -2,7 +2,7 @@
 from uuid import uuid4
 import streamlit as st
 from filesystem_browser_backend import API, setup
-from juena_core.ui.filesystem import render_filesystem, select_analysis_file
+from juena_core.ui.filesystem import render_filesystem
 from juena_core.ui.streaming import stream_and_display_response
 
 st.set_page_config(layout="wide")
@@ -18,9 +18,6 @@ with st.sidebar:
     if st.button("New session"):
         st.session_state.scope = str(uuid4())
     st.button("Rerun page")
-    if st.button("Select eight"):
-        for n in range(8):
-            select_analysis_file(st.session_state.thread_id, f"/workspace/many/file_{n:03}.txt", "0" * 64)
 chat, files = st.columns([4, 1], gap="medium")
 with files:
     render_filesystem(api_url=API, thread_id=st.session_state.thread_id,
@@ -28,8 +25,6 @@ with files:
                       refresh_generation=st.session_state.get("filesystem_refresh", {}).get(st.session_state.thread_id, 0))
 with chat:
     st.title("Streaming explorer test")
-    for path, digest in st.session_state.get("analysis_selection", {}).get(chosen, {}).items():
-        st.caption(f"Selected {path} at {digest}")
     for message in st.session_state.messages:
         st.write(message.content)
     event = st.session_state.pop("filesystem_mention", None)

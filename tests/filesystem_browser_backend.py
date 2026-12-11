@@ -19,12 +19,16 @@ from juena_core.clients.base import BaseAgentClient
 from juena_core.filesystem import api as routes
 from juena_core.filesystem.service import ConversationFilesystem
 from juena_core.filesystem.storage import WorkspaceStore
+from juena_core.sandbox.selection import analysis_inputs
 from juena_core.server.chat.repository import ChatNotFoundError
 from juena_core.server.database.connection import get_db_session
 from juena_core.server.streaming.own_task import AgentStreamResponse
 
 API = "http://127.0.0.1:19621"
 ORIGIN = "http://127.0.0.1:19620"
+# Files whose @ tokens could be confused; added on demand and removed on reset.
+MENTIONED = ("/workspace/fit.json", "/workspace/uploads/fit.json",
+             "/workspace/outputs/fit params.json", "/workspace/uploads/old/scan.csv")
 
 
 @st.cache_resource
@@ -118,7 +122,15 @@ def setup():
         if action == "reset":
             locks.close(); expired = paused = False
             stats.update(started=0, completed=0, cancelled=0, filesystem_requests=0)
+            for path in MENTIONED:
+                files.path(path).unlink(missing_ok=True)
+            for folder in ("/workspace/uploads/old", "/workspace/uploads"):
+                if files.path(folder).is_dir():
+                    files.path(folder).rmdir()
             seed()
+        elif action == "mentions":
+            for path in MENTIONED:
+                files.store.put(files.workspace_id, path, b"{}", create=True)
         elif action == "lock":
             locks.enter_context(files.guard(operation=True, shared=True))
             locks.enter_context(files.guard(execution=True))
@@ -133,6 +145,14 @@ def setup():
         elif action == "mutate":
             files.store.put(files.workspace_id, "/workspace/analysis.py", b"agent changed this\n")
         return {"ok": True}
+
+    @api.post("/test/resolve")
+    async def resolve(request: Request):
+        """Which files the server would give an analysis of this message."""
+        payload = await request.json()
+        files = filesystem.for_thread("alice", payload["thread_id"])
+        with files.guard(shared=True):
+            return {"named": analysis_inputs(files, payload["message"]).named}
 
     @api.post("/test/stream")
     async def stream(request: Request):

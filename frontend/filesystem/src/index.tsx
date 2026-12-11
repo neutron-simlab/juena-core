@@ -7,7 +7,7 @@ import { Mention } from './Mention';
 import { ApiError, basename, cache, dirty, fileUrl, getStore, parent, request, type Data, type Draft, type Page, type Preview, type View } from './state';
 import './style.css';
 
-type Bridge = { publish: (view: View) => void; ask: (path: string, revision?: string) => void; authLost: () => void };
+type Bridge = { publish: (view: View) => void; ask: (path: string) => void; authLost: () => void };
 function Explorer({ data, publish, ask, authLost }: { data: Data } & Bridge) {
   const store = getStore(data);
   const [view, setView] = useState(store.view);
@@ -228,14 +228,6 @@ function Explorer({ data, publish, ask, authLost }: { data: Data } & Bridge) {
             {dirty(view.draft) && <button disabled={saving} onClick={() => update({ draft: { ...view.draft!, text: view.draft!.preview.text } })}>Discard</button>}
             <button disabled={saving} onClick={() => guard(() => { update({ draft: null }); store.previews.delete(filePath); setReload(value => value + 1); })}>Reload file</button>
             <button onClick={() => void download()}>Download</button>
-            {data.analysis && filePath.startsWith('/workspace/') && !filePath.split('/').some(part => part.startsWith('.')) && <button disabled={!preview || dirty(view.draft) || saving} onClick={async () => {
-              try {
-                const response = await request(data, fileUrl(data, '/analysis-file?path=' + encodeURIComponent(filePath)));
-                const selection = await response.json();
-                ask(selection.path, selection.revision);
-                setQueued('Selected for analysis.');
-              } catch (error) { fail(error, setFileNotice); }
-            }}>Use in analysis</button>}
             <button disabled={!preview || dirty(view.draft) || saving} onClick={() => { ask(filePath); setQueued('Path queued for your next message.'); }}>Ask about this file</button>
           </div>
           {queued && <p className="notice" role="status">{queued}</p>}
@@ -253,15 +245,15 @@ function Explorer({ data, publish, ask, authLost }: { data: Data } & Bridge) {
   </section>;
 }
 
-type Ask = { id: string; thread_id: string; path: string; revision?: string };
+type Ask = { id: string; thread_id: string; path: string };
 const mounts = new WeakMap<object, { root: Root; host: HTMLDivElement }>();
-// The last few composer events, sent together so that two quick picks are not
+// The last few composer events, sent together so that two quick asks are not
 // collapsed into one state value before Python reads it.
 const asked = new WeakMap<object, Ask[]>();
 export default function render({ data, parentElement, setStateValue, setTriggerValue }: FrontendRendererArgs) {
   const props = data as Data;
-  const ask = (path: string, revision?: string) => {
-    const events = [...(asked.get(parentElement) ?? []), { id: crypto.randomUUID(), thread_id: props.threadId, path, revision }].slice(-8);
+  const ask = (path: string) => {
+    const events = [...(asked.get(parentElement) ?? []), { id: crypto.randomUUID(), thread_id: props.threadId, path }].slice(-8);
     asked.set(parentElement, events);
     setStateValue('ask', events);
   };
@@ -280,7 +272,7 @@ export default function render({ data, parentElement, setStateValue, setTriggerV
       publish={view => setStateValue('view', view)}
       authLost={() => setTriggerValue('auth_lost', true)}
       ask={ask} />
-    {props.composer && <Mention key={`${props.sessionScope}:${props.threadId}`} data={props} ask={ask} />}
+    {props.composer && <Mention key={`${props.sessionScope}:${props.threadId}`} data={props} />}
   </>);
   return () => { root.unmount(); host.remove(); mounts.delete(parentElement); };
 }

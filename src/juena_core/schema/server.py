@@ -57,15 +57,14 @@ class UserInput(BaseModel):
     )
 
 
-class AnalysisFile(BaseModel):
-    path: str = Field(min_length=1, max_length=4096)
-    revision: str = Field(pattern=r"^[a-f0-9]{64}$")
-
-
 class StreamInput(UserInput):
     """User input for a streamed agent response."""
 
-    selected_files: list[AnalysisFile] | None = Field(default=None, max_length=16)
+    selected_files: list[Any] | None = Field(
+        default=None,
+        description="No longer supported: any value, even an empty list, is refused; omit it. "
+        "Eligible uploads are available automatically, and the message names other files with @.",
+    )
 
 
 class ToolCall(TypedDict):

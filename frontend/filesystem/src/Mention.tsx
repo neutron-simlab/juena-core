@@ -3,9 +3,11 @@ import { createPortal } from 'react-dom';
 import { ApiError, basename, fileUrl, request, type Data, type Entry, type Page } from './state';
 
 // The composer's @ picker: typing `@scan` in the chat input lists this
-// conversation's files, and choosing one selects it for analysis exactly as
-// "Use in analysis" does. The trigger and the keys follow juena-zotero's
-// composer (packages/chat/src/turn.ts, ChatView.tsx).
+// conversation's files, and choosing one writes its @ token into the message.
+// The server gives each file a message names to that message's analysis, so
+// the token must name exactly the chosen file (sandbox/selection.py). The
+// trigger and the keys follow juena-zotero's composer (packages/chat/src/turn.ts,
+// ChatView.tsx).
 
 const INPUT = '[data-testid="stChatInputTextArea"]';
 const SHOWN = 8;
@@ -21,8 +23,23 @@ export function mentionAt(text: string, caret: number): Token | null {
   return match ? { query: match[2], start: before.length - match[2].length - 1, caret } : null;
 }
 
-/** What "Use in analysis" accepts: a /workspace file with no hidden part. */
-const selectable = (path: string) => path.startsWith('/workspace/') && !path.split('/').some(part => part.startsWith('.'));
+const UPLOADS = '/workspace/uploads';
+
+/**
+ * The token that names `path` in a message, as the server reads it: `@name`
+ * for a file directly in the uploads folder, otherwise `@/workspace/...`,
+ * quoted when it contains whitespace. Null when no token can name it.
+ */
+export function mentionFor(path: string): string | null {
+  if (!path.startsWith('/workspace/') || path.includes('"') || /[\u0000-\u001f]/.test(path)) return null;
+  const slash = path.lastIndexOf('/');
+  const token = path.slice(0, slash) === UPLOADS ? path.slice(slash + 1) : path;
+  return /\s/.test(token) ? `@"${token}"` : `@${token}`;
+}
+
+/** What analysis accepts: a /workspace file with no hidden part, outside the history, that a token can name. */
+const selectable = (path: string) => path.startsWith('/workspace/') && !path.startsWith('/workspace/conversation_history/')
+  && !path.split('/').some(part => part.startsWith('.')) && mentionFor(path) !== null;
 const folder = (path: string) => path.slice('/workspace/'.length, path.lastIndexOf('/') + 1) || 'workspace';
 
 async function walk(data: Data, signal: AbortSignal): Promise<Entry[]> {
@@ -42,14 +59,13 @@ async function walk(data: Data, signal: AbortSignal): Promise<Entry[]> {
   return files.slice(0, MAX_FILES);
 }
 
-/** Remove `@query` and one following space; keep the rest of the draft and put the caret where the token was. */
-function removeToken(token: Token) {
+/** Replace `@query` and one following space with `text` and a space; keep the rest of the draft, with the caret after it. */
+function replaceToken(token: Token, text: string) {
   const input = document.querySelector<HTMLTextAreaElement>(INPUT);
-  // The user may have kept typing while the file was being selected.
   if (!input || input.value.slice(token.start, token.caret) !== '@' + token.query) return;
   const end = token.caret + (/\s/.test(input.value.charAt(token.caret)) ? 1 : 0);
   input.focus();
-  input.setRangeText('', token.start, end, 'end');
+  input.setRangeText(text + ' ', token.start, end, 'end');
   // The chat input is a React-controlled textarea: it updates its draft on this event.
   input.dispatchEvent(new Event('input', { bubbles: true }));
 }
@@ -67,45 +83,29 @@ const STYLE = `
 @media (forced-colors: active) { .juena-mention-option[aria-selected="true"] { outline: 2px solid Highlight; } }
 `;
 
-export function Mention({ data, ask }: { data: Data; ask: (path: string, revision: string) => void }) {
+export function Mention({ data }: { data: Data }) {
   const enabled = !!data.composer?.enabled;
-  const selected = data.composer?.selected ?? [];
   const [token, setToken] = useState<Token | null>(null);
   const [files, setFiles] = useState<Entry[] | null>(null);
   const [note, setNote] = useState('');
   const [active, setActive] = useState(0);
   const listId = useId();
   const walking = useRef<AbortController | null>(null);
-  // The choice being selected, with the token it was made from.
-  const pending = useRef<{ controller: AbortController; token: Token } | null>(null);
   const open = enabled && token !== null;
 
   const query = token?.query.toLowerCase() ?? '';
-  // Excluding selected files first, so they cannot hide one that could be added.
   const items = !open || !files ? [] : files
-    .filter(entry => !selected.includes(entry.path) && entry.path.slice('/workspace/'.length).toLowerCase().includes(query))
+    .filter(entry => entry.path.slice('/workspace/'.length).toLowerCase().includes(query))
     .sort((a, b) => (b.modified_at ?? '').localeCompare(a.modified_at ?? ''))
     .slice(0, SHOWN);
   const current = Math.min(active, Math.max(items.length - 1, 0));
 
-  const choose = async (entry: Entry) => {
+  const choose = (entry: Entry) => {
     const at = live.current.token;
-    if (!at) return;
-    pending.current?.controller.abort();
-    const controller = new AbortController();
-    pending.current = { controller, token: at };
-    setNote('Selecting…');
-    try {
-      const response = await request(data, fileUrl(data, '/analysis-file?path=' + encodeURIComponent(entry.path)), { signal: controller.signal });
-      const selection = await response.json();
-      if (controller.signal.aborted) return;
-      pending.current = null;
-      removeToken(at);
-      ask(selection.path, selection.revision);
-      setToken(null); setNote('');
-    } catch (error) {
-      if (!controller.signal.aborted) setNote(error instanceof Error ? error.message : 'Could not select this file.');
-    }
+    const text = mentionFor(entry.path);
+    if (!at || !text) return;
+    replaceToken(at, text);
+    setToken(null);
   };
   const live = useRef({ open, items, current, token, choose });
   live.current = { open, items, current, token, choose };
@@ -117,7 +117,7 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
       style.textContent = STYLE;
       document.head.appendChild(style);
     }
-    return () => { walking.current?.abort(); pending.current?.controller.abort(); };
+    return () => { walking.current?.abort(); };
   }, []);
 
   useEffect(() => {
@@ -146,7 +146,7 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
         setActive((current + (event.key === 'ArrowDown' ? 1 : items.length - 1)) % items.length);
       } else if (event.key === 'Enter' || event.key === 'Tab') {
         stop(event);
-        void choose(items[current]);
+        choose(items[current]);
       }
     };
     const keyup = (event: KeyboardEvent) => {
@@ -190,16 +190,6 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
 
   useEffect(() => setActive(0), [token?.query, files]);
 
-  // A choice still being selected is dropped once its token closes or changes,
-  // so Escape, or typing on, leaves the draft and the selection as they were.
-  useEffect(() => {
-    if (pending.current && pending.current.token !== token) {
-      pending.current.controller.abort();
-      pending.current = null;
-      setNote('');
-    }
-  }, [token]);
-
   // The chat input is rebuilt when a response starts or ends, so these are set
   // again on every render rather than once.
   useEffect(() => {
@@ -225,7 +215,7 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
       {items.length > 0 && <div role="listbox" id={listId} aria-label="Conversation files">
         {items.map((entry, index) => <div role="option" id={`${listId}-${index}`} key={entry.path}
           aria-selected={index === current} className="juena-mention-option" title={entry.path}
-          onMouseDown={event => event.preventDefault()} onClick={() => void choose(entry)}>
+          onMouseDown={event => event.preventDefault()} onClick={() => choose(entry)}>
           <span>{basename(entry.path)}</span><span className="juena-mention-folder">{folder(entry.path)}</span>
         </div>)}
       </div>}

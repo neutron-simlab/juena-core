@@ -34,7 +34,7 @@ from juena_core.sandbox.constants import (
     MAX_FILE_ARTIFACTS_PER_EXECUTION,
 )
 from juena_core.sandbox.evidence import record_sandbox_execution
-from juena_core.sandbox.selection import MAX_FILE_BYTES, selected_path
+from juena_core.sandbox.selection import MAX_FILE_BYTES, UPLOADS, selected_path
 
 __all__ = ["OpenSandboxBackend"]
 
@@ -120,7 +120,7 @@ def _publish(run, sandbox):
         selected_path(path)
         if not path.startswith("/workspace/outputs/"):
             raise ValueError("Invalid output path")
-        if path in run.revisions or run.published.get(path) == (size, modified):
+        if path in run.inputs or run.published.get(path) == (size, modified):
             continue
         name = PurePosixPath(path)
         limit = MAX_FILE_ARTIFACT_BYTES
@@ -251,6 +251,8 @@ class OpenSandboxBackend:
                 if result.exit_code == 0:
                     refs = _publish(run, sandbox)
                 status = "completed" if result.exit_code == 0 else "failed"
+                if note := run.skipped_note():
+                    result.output = note + "\n" + result.output
         except (ValueError, TimeoutError) as exc:
             status = "timed_out" if isinstance(exc, TimeoutError) else "failed"
             result = ExecuteResponse(output=str(exc), exit_code=1)
@@ -281,10 +283,13 @@ class OpenSandboxBackend:
         responses = []
         with self.run.operation() as sandbox:
             for path, data in files:
-                assert_safe_path(path)
+                logical = assert_safe_path(path)
                 self.run.control.check()
+                # The inputs and the uploads folder are read-only mounts;
+                # writing one would fail in the provider and end the turn.
                 if (
-                    path in self.run.revisions
+                    str(logical) in self.run.inputs
+                    or logical.is_relative_to(UPLOADS)
                     or not path.startswith(("/workspace/", "/tmp/"))
                     or len(data) > MAX_FILE_BYTES
                 ):

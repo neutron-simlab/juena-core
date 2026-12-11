@@ -17,11 +17,13 @@ from __future__ import annotations
 
 from pathlib import Path
 from datetime import timedelta
+import json
 from typing import TypedDict
 from uuid import UUID, uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from langchain_core.messages import HumanMessage
 from langgraph.graph import END, START, StateGraph
 
 from juena_core import config as config_module
@@ -766,79 +768,130 @@ def test_an_unknown_level_is_refused_and_an_omitted_one_means_none(client) -> No
     assert _SEEN_LEVELS == [None]
 
 
+def _frames(response):
+    return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+
+
+def _record_analysis_runs(monkeypatch):
+    """Return the inputs of every analysis run the API prepares, in order."""
+    from juena_core.sandbox import opensandbox_run
+
+    seen = []
+
+    class Recording(opensandbox_run.OpenSandboxRun):
+        def __init__(self, control, files, inputs):
+            seen.append(list(inputs))
+            super().__init__(control, files, inputs)
+
+    monkeypatch.setattr(opensandbox_run, "OpenSandboxRun", Recording)
+    return seen
+
+
+def _last_human(client: TestClient, thread_id: str):
+    async def read():
+        graph = await registry_module.get_agent(SIMULATOR)
+        state = await graph.aget_state({"configurable": {"thread_id": thread_id}})
+        return [m for m in state.values["messages"] if m.type == "human"][-1]
+
+    return client.portal.call(read)
+
+
 @pytest.mark.parametrize("client", ["analysis"], indirect=True)
-def test_foreground_grants_current_uploads_and_explicit_revisions(client):
-    import hashlib
-    import json
+def test_eligible_uploads_reach_later_messages_and_named_files_are_required(client, user_id, monkeypatch):
     pytest.importorskip("opensandbox")
-    thread_id = _create_chat(client, SIMULATOR)
-    data = {"thread_id": thread_id, "message": "Compare files"}
-    first = client.post("/stream_with_files", data=data, files={"attachments": ("a.dat", b"raw", "text/plain")})
-
-    def grants(response):
-        frames = [json.loads(line[6:]) for line in response.text.splitlines()
-                  if line.startswith("data: {")]
-        assert not any(f["type"] == "error" for f in frames), frames
-        return next(f["files"] for f in frames if f["type"] == "analysis_files")
-
-    expected = {"/workspace/uploads/a.dat": hashlib.sha256(b"raw").hexdigest()}
-    assert grants(first) == expected
-    assert grants(client.post("/stream", json=data)) == {}
-    path, revision = next(iter(expected.items()))
-    selection = client.get(f"/threads/{thread_id}/filesystem/analysis-file", params={"path": path}).json()
-    assert selection == {"path": path, "revision": revision}
-    assert grants(client.post("/stream", json={**data, "selected_files": [selection]})) == expected
-    second = client.post("/stream_with_files", data={**data, "selected_files": json.dumps([selection])},
-                         files={"attachments": ("b.dat", b"new", "text/plain")})
-    assert grants(second) == {**expected, "/workspace/uploads/b.dat": hashlib.sha256(b"new").hexdigest()}
-    stale = client.post("/stream", json={**data, "selected_files": [{"path": path, "revision": "0"*64}]})
-    assert "Selected file changed" in stale.text
+    from juena_core.filesystem import service
     from pdf_samples import text_pdf
-    paper = text_pdf(["Neutron scattering"])
-    pdf = client.post("/stream_with_files", data=data, files={"attachments": ("paper.pdf", paper, "application/pdf")})
-    assert grants(pdf) == {
-        "/workspace/uploads/paper.pdf": hashlib.sha256(paper).hexdigest(),
-        "/workspace/uploads/paper.pdf.md": hashlib.sha256(b"converted text").hexdigest(),
-    }
-    assert grants(client.post("/stream", json=data)) == {}
 
-
-@pytest.mark.parametrize("client", ["analysis"], indirect=True)
-def test_a_changed_selection_keeps_the_new_upload_for_a_retry_without_reuploading(client):
-    """scan.csv is selected, then edited; the next message also uploads background.csv."""
-    import hashlib
-    import json
-    pytest.importorskip("opensandbox")
+    seen = _record_analysis_runs(monkeypatch)
     thread_id = _create_chat(client, SIMULATOR)
     data = {"thread_id": thread_id, "message": "Fit the scan"}
-    digest = lambda content: hashlib.sha256(content).hexdigest()
+    scan, markdown = "/workspace/uploads/scan.csv", "/workspace/uploads/paper.pdf.md"
+    first = client.post("/stream_with_files", data=data, files={"attachments": ("scan.csv", b"1\n2\n9\n", "text/plain")})
+    assert not any(f["type"] == "error" for f in _frames(first)), first.text
+    # Another day: no attachment, and nothing chosen in the browser.
+    later = client.post("/stream", json={**data, "message": "now the median"})
+    assert not any(f["type"] == "error" for f in _frames(later)), later.text
+    assert seen == [[{"path": scan, "required": False}]] * 2
+    human = _last_human(client, thread_id)
+    assert human.additional_kwargs["analysis_files"] == [{"path": scan, "required": False}]
+    assert f'Read-only analysis inputs (exact paths): ["{scan}"]' in human.content
 
-    def frames(response):
-        return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+    files = service.get_filesystem().for_thread(str(user_id), thread_id)
+    fit = "/workspace/outputs/fit params.json"
+    files.store.put(files.workspace_id, fit, b"{}", create=True)
+    client.post("/stream_with_files", data=data,
+                files={"attachments": ("paper.pdf", text_pdf(["Neutron scattering"]), "application/pdf")})
+    assert seen[-1] == [{"path": markdown, "required": False}, {"path": scan, "required": False}]
+    named = client.post("/stream", json={**data, "message": 'refit @"/workspace/outputs/fit params.json" with @paper.pdf'})
+    assert not any(f["type"] == "error" for f in _frames(named)), named.text
+    assert seen[-1] == [{"path": fit, "required": True}, {"path": markdown, "required": True},
+                        {"path": scan, "required": False}]
 
-    scan, background = "/workspace/uploads/scan.csv", "/workspace/uploads/background.csv"
-    first = client.post("/stream_with_files", data=data, files={"attachments": ("scan.csv", b"1\n2\n3\n", "text/plain")})
-    old = next(f["files"] for f in frames(first) if f["type"] == "analysis_files")[scan]
-    saved = client.put(f"/threads/{thread_id}/filesystem/file", json={"path": scan, "text": "1\n2\n9\n", "revision": old})
-    assert saved.status_code == 200, saved.text
-    new = saved.json()["revision"]
-    assert new == digest(b"1\n2\n9\n") != old
+    # A named file that cannot be analysed refuses the message, which is not stored.
+    with open(files.path("/workspace/uploads/big.tif", write=True), "wb") as handle:
+        handle.truncate(64 * 1024**2 + 1)
+    stored = len(client.get(f"/chats/{thread_id}").json()["messages"])
+    refused = _frames(client.post("/stream", json={**data, "message": "inspect @big.tif"}))
+    assert [f["content"] for f in refused if f["type"] == "error"] == ["@big.tif is over the 64 MiB per-file limit"]
+    assert len(client.get(f"/chats/{thread_id}").json()["messages"]) == stored
 
-    refused = frames(client.post(
-        "/stream_with_files", data={**data, "selected_files": json.dumps([{"path": scan, "revision": old}])},
-        files={"attachments": ("background.csv", b"0\n", "text/plain")},
-    ))
-    kinds = [f["type"] for f in refused]
-    assert "analysis_files" not in kinds
-    assert kinds.index("analysis_files_stale") < kinds.index("error")
-    stale = refused[kinds.index("analysis_files_stale")]
-    assert stale == {"type": "analysis_files_stale", "thread_id": thread_id,
-                     "files": {background: digest(b"0\n"), scan: new}, "changed": [scan]}
-    assert refused[kinds.index("error")]["content"] == f"Selected file changed. Select it again: {scan}"
+    # An older client's grant, even an empty one, is refused rather than widened.
+    for grant in ([{"path": scan, "revision": "0" * 64}], []):
+        for response in (
+            client.post("/stream", json={**data, "selected_files": grant}),
+            client.post("/stream_with_files", data={**data, "selected_files": json.dumps(grant)}),
+        ):
+            assert response.status_code == 422 and "selected_files is no longer supported" in response.text
+    assert client.post("/stream", json=data).status_code == 200
 
-    retry = frames(client.post("/stream", json={**data, "selected_files": [
-        {"path": scan, "revision": new}, {"path": background, "revision": digest(b"0\n")}]}))
-    assert not any(f["type"] == "error" for f in retry), retry
-    assert next(f["files"] for f in retry if f["type"] == "analysis_files") == {scan: new, background: digest(b"0\n")}
-    listing = client.get(f"/threads/{thread_id}/filesystem", params={"path": "/workspace/uploads"}).json()
-    assert sorted(entry["path"] for entry in listing["entries"]) == [background, scan]
+
+async def _pausing_factory(provider: str, model: str):
+    from deepagents.middleware.filesystem import FilesystemState
+    from langgraph.types import interrupt
+
+    def ask(state):
+        interrupt({"kind": "clarification", "question": "Continue?"})
+        return {}
+
+    graph = StateGraph(FilesystemState)
+    graph.add_node("ask", ask)
+    graph.add_edge(START, "ask")
+    graph.add_edge("ask", END)
+    return object(), graph.compile(checkpointer=get_checkpointer())
+
+
+@pytest.mark.parametrize("client", ["analysis"], indirect=True)
+def test_a_resumed_turn_keeps_its_inputs_including_an_older_revision_grant(client, user_id, monkeypatch):
+    pytest.importorskip("opensandbox")
+    from juena_core.filesystem import service
+
+    registry_module.register_agent_factory(SIMULATOR, _pausing_factory, set_as_default=True)
+    seen = _record_analysis_runs(monkeypatch)
+
+    def resume(thread_id):
+        pending = client.get(f"/threads/{thread_id}/pending-interrupt").json()["clarification"]
+        response = client.post("/resume", json={"kind": "clarification", "thread_id": thread_id,
+                                                 "interrupt_id": pending["interrupt_id"], "answer": "yes"})
+        assert response.status_code == 200 and '"type": "error"' not in response.text, response.text
+
+    thread_id = _create_chat(client, SIMULATOR)
+    files = service.get_filesystem().for_thread(str(user_id), thread_id)
+    files.ensure()
+    fit = "/workspace/outputs/fit.json"
+    revision = files.store.put(files.workspace_id, fit, b"{}", create=True)
+    paused = client.post("/stream", json={"thread_id": thread_id, "message": f"refit @{fit}"})
+    assert "clarification_required" in paused.text, paused.text
+    resume(thread_id)
+    assert seen == [[{"path": fit, "required": True}]] * 2
+
+    # A turn paused by the previous release stored {path: revision}.
+    older = _create_chat(client, SIMULATOR)
+
+    async def pause_with_an_older_grant():
+        graph = await registry_module.get_agent(SIMULATOR)
+        await graph.ainvoke({"messages": [HumanMessage(content="refit", additional_kwargs={
+            "analysis_files": {fit: revision}})]}, {"configurable": {"thread_id": older}})
+
+    client.portal.call(pause_with_an_older_grant)
+    resume(older)
+    assert seen[-1] == [{"path": fit, "required": True, "revision": revision}]
