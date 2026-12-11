@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import type { FrontendRendererArgs } from '@streamlit/component-v2-lib';
 import { Editor } from './Editor';
 import { MarkdownPreview } from './Markdown';
+import { Mention } from './Mention';
 import { ApiError, basename, cache, dirty, fileUrl, getStore, parent, request, type Data, type Draft, type Page, type Preview, type View } from './state';
 import './style.css';
 
@@ -252,9 +253,18 @@ function Explorer({ data, publish, ask, authLost }: { data: Data } & Bridge) {
   </section>;
 }
 
+type Ask = { id: string; thread_id: string; path: string; revision?: string };
 const mounts = new WeakMap<object, { root: Root; host: HTMLDivElement }>();
+// The last few composer events, sent together so that two quick picks are not
+// collapsed into one state value before Python reads it.
+const asked = new WeakMap<object, Ask[]>();
 export default function render({ data, parentElement, setStateValue, setTriggerValue }: FrontendRendererArgs) {
   const props = data as Data;
+  const ask = (path: string, revision?: string) => {
+    const events = [...(asked.get(parentElement) ?? []), { id: crypto.randomUUID(), thread_id: props.threadId, path, revision }].slice(-8);
+    asked.set(parentElement, events);
+    setStateValue('ask', events);
+  };
   let mount = mounts.get(parentElement);
   if (!mount) {
     const host = document.createElement('div');
@@ -263,9 +273,14 @@ export default function render({ data, parentElement, setStateValue, setTriggerV
     mounts.set(parentElement, mount);
   }
   const { root, host } = mount;
-  root.render(<Explorer key={`${props.sessionScope}:${props.threadId}`} data={props}
-    publish={view => setStateValue('view', view)}
-    authLost={() => setTriggerValue('auth_lost', true)}
-    ask={(path, revision) => setStateValue('ask', { id: crypto.randomUUID(), thread_id: props.threadId, path, revision })} />);
+  // Keyed by conversation: switching chats unmounts the picker, which drops
+  // its results and cancels a listing still in flight.
+  root.render(<>
+    <Explorer key={`${props.sessionScope}:${props.threadId}`} data={props}
+      publish={view => setStateValue('view', view)}
+      authLost={() => setTriggerValue('auth_lost', true)}
+      ask={ask} />
+    {props.composer && <Mention key={`${props.sessionScope}:${props.threadId}`} data={props} ask={ask} />}
+  </>);
   return () => { root.unmount(); host.remove(); mounts.delete(parentElement); };
 }
