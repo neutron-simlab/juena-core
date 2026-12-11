@@ -63,6 +63,7 @@ const STYLE = `
 .juena-mention-option[aria-selected="true"], .juena-mention-option:hover { background: #eff6ff; }
 .juena-mention-folder { overflow: hidden; color: #71717a; font-size: .75rem; text-overflow: ellipsis; white-space: nowrap; }
 .juena-mention-note { margin: 0; padding: .375rem .5rem; color: #71717a; }
+.juena-mention-hint { margin: 0; padding: 0 .5rem .375rem; color: #71717a; font-size: .75rem; }
 @media (forced-colors: active) { .juena-mention-option[aria-selected="true"] { outline: 2px solid Highlight; } }
 `;
 
@@ -75,7 +76,8 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
   const [active, setActive] = useState(0);
   const listId = useId();
   const walking = useRef<AbortController | null>(null);
-  const choosing = useRef<AbortController | null>(null);
+  // The choice being selected, with the token it was made from.
+  const pending = useRef<{ controller: AbortController; token: Token } | null>(null);
   const open = enabled && token !== null;
 
   const query = token?.query.toLowerCase() ?? '';
@@ -89,14 +91,15 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
   const choose = async (entry: Entry) => {
     const at = live.current.token;
     if (!at) return;
-    choosing.current?.abort();
+    pending.current?.controller.abort();
     const controller = new AbortController();
-    choosing.current = controller;
+    pending.current = { controller, token: at };
     setNote('Selecting…');
     try {
       const response = await request(data, fileUrl(data, '/analysis-file?path=' + encodeURIComponent(entry.path)), { signal: controller.signal });
       const selection = await response.json();
       if (controller.signal.aborted) return;
+      pending.current = null;
       removeToken(at);
       ask(selection.path, selection.revision);
       setToken(null); setNote('');
@@ -114,7 +117,7 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
       style.textContent = STYLE;
       document.head.appendChild(style);
     }
-    return () => { walking.current?.abort(); choosing.current?.abort(); };
+    return () => { walking.current?.abort(); pending.current?.controller.abort(); };
   }, []);
 
   useEffect(() => {
@@ -134,6 +137,9 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
       const { open, items, current, choose } = live.current;
       if (!open || !input(event.target) || event.isComposing || event.keyCode === 229) return;
       if (event.key === 'Escape') { stop(event); setToken(null); return; }
+      // While the list is open, Enter never sends: it chooses, or waits while
+      // files are listed. Escape closes the list; then Enter sends as usual.
+      if (event.key === 'Enter' && !items.length) { stop(event); return; }
       if (!items.length) return;
       if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
         stop(event);
@@ -184,6 +190,16 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
 
   useEffect(() => setActive(0), [token?.query, files]);
 
+  // A choice still being selected is dropped once its token closes or changes,
+  // so Escape, or typing on, leaves the draft and the selection as they were.
+  useEffect(() => {
+    if (pending.current && pending.current.token !== token) {
+      pending.current.controller.abort();
+      pending.current = null;
+      setNote('');
+    }
+  }, [token]);
+
   // The chat input is rebuilt when a response starts or ends, so these are set
   // again on every render rather than once.
   useEffect(() => {
@@ -214,6 +230,7 @@ export function Mention({ data, ask }: { data: Data; ask: (path: string, revisio
         </div>)}
       </div>}
       {(note || !items.length) && <p className="juena-mention-note" role="status">{note || empty}</p>}
+      {!items.length && <p className="juena-mention-hint">Esc closes this list.</p>}
     </div>,
     document.body,
   );
