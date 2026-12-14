@@ -11,6 +11,7 @@ into "passed".
 
 from __future__ import annotations
 
+import asyncio
 import inspect as inspect_module
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -21,6 +22,7 @@ import pytest_asyncio
 from sqlalchemy import inspect, text
 
 from juena_core.config import CoreSettings
+from juena_core.log import bind_log_context
 from juena_core.schema.llm_models import BlabladorModelName
 from juena_core.server import identity as identity_module
 from juena_core.server.chat.repository import (
@@ -113,7 +115,7 @@ async def db_session(database):
 
 
 async def _principal(session, *, subject: str = "subject-1") -> Principal:
-    principal = await upsert_principal(
+    principal, _ = await upsert_principal(
         session,
         subject=subject,
         issuer="https://idp.example/entity",
@@ -172,6 +174,73 @@ async def test_session_round_trip_and_revocation(db_session) -> None:
     with pytest.raises(Exception) as excinfo:
         await session_principal(session_token=token, session=db_session)
     assert excinfo.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_session_names_the_caller_in_the_log_context(db_session) -> None:
+    principal = await _principal(db_session)
+    token = await create_auth_session(db_session, principal)
+    await db_session.commit()
+
+    with bind_log_context(request_id="req-1") as context:
+        await session_principal(session_token=token, session=db_session)
+
+    assert context.user_id == str(principal.id)
+
+
+@pytest.mark.asyncio
+async def test_only_the_first_sign_in_reports_a_created_user(db_session) -> None:
+    first, created = await upsert_principal(db_session, subject="new", issuer="urn:idp")
+    await db_session.commit()
+    again, created_again = await upsert_principal(db_session, subject="new", issuer="urn:idp")
+    await db_session.commit()
+
+    assert created is True
+    assert created_again is False
+    assert again.id == first.id
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_sign_ins_create_one_user_and_both_succeed(database) -> None:
+    """The second insert waits on the first's uncommitted row, then sees it.
+
+    Without the savepoint, the loser's unique-constraint failure would end its
+    transaction, and the person's second browser would get an error.
+    """
+
+    factory = connection_module.get_session_factory()
+    async with factory() as first_session, factory() as second_session:
+        first, first_created = await upsert_principal(
+            first_session, subject="racing", issuer="urn:idp"
+        )
+        second_task = asyncio.create_task(
+            upsert_principal(second_session, subject="racing", issuer="urn:idp")
+        )
+        await asyncio.sleep(0.3)
+        assert not second_task.done(), "the second insert should wait on the first"
+        await first_session.commit()
+        second, second_created = await asyncio.wait_for(second_task, 5)
+        await second_session.commit()
+
+    assert (first_created, second_created) == (True, False)
+    assert second.id == first.id
+    async with factory() as session:
+        count = await session.execute(
+            text("SELECT count(*) FROM users WHERE saml_subject = 'racing'")
+        )
+        assert count.scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_a_rolled_back_first_sign_in_leaves_no_user(db_session) -> None:
+    _, created = await upsert_principal(db_session, subject="gone", issuer="urn:idp")
+    await db_session.rollback()
+
+    count = await db_session.execute(
+        text("SELECT count(*) FROM users WHERE saml_subject = 'gone'")
+    )
+    assert created is True
+    assert count.scalar_one() == 0
 
 
 @pytest.mark.asyncio

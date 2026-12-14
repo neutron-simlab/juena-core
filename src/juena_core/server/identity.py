@@ -20,10 +20,11 @@ from uuid import UUID
 
 from fastapi import Cookie, Depends, HTTPException, status
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from juena_core.config import settings
-from juena_core.log import get_logger
+from juena_core.log import get_logger, set_log_user
 from juena_core.server.database.connection import get_db_session, get_session_factory
 from juena_core.server.database.models import AuthSession, User, utc_now
 
@@ -103,6 +104,13 @@ def _to_principal(user: User) -> Principal:
     )
 
 
+async def _find_user(session: AsyncSession, *, issuer: str, subject: str) -> User | None:
+    result = await session.execute(
+        select(User).where(User.issuer == issuer, User.subject == subject)
+    )
+    return result.scalar_one_or_none()
+
+
 async def upsert_principal(
     session: AsyncSession,
     *,
@@ -110,12 +118,17 @@ async def upsert_principal(
     issuer: str,
     email: str | None = None,
     display_name: str | None = None,
-) -> Principal:
+) -> tuple[Principal, bool]:
     """Record a caller's identity provider details, creating the row if new.
 
     Takes the fields rather than an identity object, because the object that
     carries them is the application's: a SAML assertion, for example, or
     nothing at all where :func:`local_principal` is used.
+
+    Two first sign-ins of the same person can race. The insert runs in a
+    savepoint, so the loser updates the winner's row instead of failing, and
+    only one of them reports the row as created. Nothing is logged here: the
+    caller has not committed yet, so it logs once its commit succeeds.
 
     Args:
         session: The database session. Changes are flushed, not committed.
@@ -125,30 +138,37 @@ async def upsert_principal(
         display_name: The name to show, if known.
 
     Returns:
-        The caller as a :class:`Principal`.
+        The caller as a :class:`Principal`, and whether this call created
+        their ``users`` row.
     """
 
-    result = await session.execute(
-        select(User).where(User.issuer == issuer, User.subject == subject)
-    )
-    user = result.scalar_one_or_none()
+    user = await _find_user(session, issuer=issuer, subject=subject)
     now = utc_now()
+    created = False
     if user is None:
-        user = User(
-            issuer=issuer,
-            subject=subject,
-            email=email,
-            display_name=display_name,
-            last_login_at=now,
-        )
-        session.add(user)
-    else:
+        try:
+            async with session.begin_nested():
+                user = User(
+                    issuer=issuer,
+                    subject=subject,
+                    email=email,
+                    display_name=display_name,
+                    last_login_at=now,
+                )
+                session.add(user)
+            created = True
+        except IntegrityError:
+            # Another sign-in inserted this person after our read.
+            user = await _find_user(session, issuer=issuer, subject=subject)
+            if user is None:
+                raise
+    if not created:
         user.email = email
         user.display_name = display_name
         user.last_login_at = now
         user.updated_at = now
     await session.flush()
-    return _to_principal(user)
+    return _to_principal(user), created
 
 
 async def create_auth_session(session: AsyncSession, principal: Principal) -> str:
@@ -274,6 +294,7 @@ async def session_principal(
     auth_session, user = row
     auth_session.last_seen_at = now
     await session.commit()
+    set_log_user(user.id)
     return _to_principal(user)
 
 
@@ -318,6 +339,7 @@ def local_principal(
     )
 
     async def dependency() -> Principal:
+        set_log_user(principal.id)
         return principal
 
     setattr(dependency, _FIXED_PRINCIPAL_ATTR, principal)
