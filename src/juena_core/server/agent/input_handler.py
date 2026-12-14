@@ -22,7 +22,7 @@ from juena_core.server.chat.input_constants import (
     DISPLAY_TEXT_KEY,
 )
 from juena_core.server.chat.input_types import UploadedAttachment
-from juena_core.tracing import with_tracing
+from juena_core.tracing import RunTracing, attach_tracing
 
 logger = get_logger(__name__)
 
@@ -83,6 +83,36 @@ class AgentInputHandler:
             ValueError: ``user_id`` is missing.
         """
 
+        return AgentInputHandler.build_traced_run_context(
+            thread_id=thread_id,
+            user_id=user_id,
+            run_id=run_id,
+            provider=provider,
+            model=model,
+            control=control,
+            level=level,
+        )[0]
+
+    @staticmethod
+    def build_traced_run_context(
+        thread_id: str | None = None,
+        user_id: str | None = None,
+        run_id: UUID | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        control: Any = None,
+        level: str | None = None,
+    ) -> tuple[AgentRunContext, RunTracing | None]:
+        """:meth:`build_run_context`, plus what the tracing hook returned for the run.
+
+        Core's chat endpoints use it to tell the application's tracer how the
+        run ended. Same arguments and errors as :meth:`build_run_context`.
+
+        Returns:
+            The run context, and the hook's :class:`RunTracing` or None
+            without a hook.
+        """
+
         run_id = run_id or uuid4()
         thread_id = thread_id or str(uuid4())
         if not user_id:
@@ -95,14 +125,15 @@ class AgentInputHandler:
             "provider": provider,
             "model": model,
         }
-        return AgentRunContext(
-            # New turns, resumes and interrupt reads all start here, so this is
-            # the one place the application's tracer is attached.
-            config=with_tracing(
-                RunnableConfig(configurable=configurable, run_id=run_id),
-                thread_id=thread_id,
-                user_id=user_id,
-            ),
+        # New turns, resumes and interrupt reads all start here, so this is
+        # the one place the application's tracer is attached.
+        config, tracing = attach_tracing(
+            RunnableConfig(configurable=configurable, run_id=run_id),
+            thread_id=thread_id,
+            user_id=user_id,
+        )
+        run = AgentRunContext(
+            config=config,
             context=RuntimeModelContext(
                 provider=provider,
                 model=model,
@@ -117,6 +148,7 @@ class AgentInputHandler:
             run_id=run_id,
             thread_id=thread_id,
         )
+        return run, tracing
 
     @staticmethod
     def build_input(

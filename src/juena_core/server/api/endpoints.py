@@ -14,6 +14,7 @@ import asyncio
 import json
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, get_args
@@ -68,6 +69,7 @@ from juena_core.server.interrupts import (
 from juena_core.server.streaming import events
 from juena_core.server.streaming.own_task import AgentStreamResponse
 from juena_core.server.streaming.processor import StreamEventProcessor, StreamPolicy
+from juena_core.server.streaming.run_report import RunReporter
 from juena_core.server.run_control import RunRegistry
 
 logger = get_logger(__name__)
@@ -188,6 +190,28 @@ def _sse(payload: dict[str, Any]) -> str:
     """Serialise one SSE payload; ``EventSourceResponse`` adds the framing."""
 
     return json.dumps(payload)
+
+
+async def _shown_interrupt(agent: CompiledStateGraph, config: Any) -> dict[str, Any] | None:
+    """Return the pending question or approval a client is shown.
+
+    The one rule for ``/pending-interrupt`` and for the paused outcome the
+    tracer is told, so both name the same next action when a turn pauses for
+    several things at once.
+
+    Args:
+        agent: The compiled graph.
+        config: The run's config, naming the thread.
+
+    Returns:
+        The interrupt's SSE payload, or None when nothing is pending.
+
+    Raises:
+        ResumeError: Interrupts are pending, but no registered kind claims any.
+    """
+
+    pending = await first_pending_interrupt(agent, config)
+    return interrupt_event(pending[0]) if pending is not None else None
 
 
 def _sse_response_example() -> dict[int | str, Any]:
@@ -350,10 +374,13 @@ def build_api_router(
     if run_controls:
         router.include_router(controls_router)
 
-    def _response(source_factory, thread_id, user_id, lease):
+    def _response(source_factory, thread_id, user_id, lease, reporter=None):
         """Wrap a run in a response that owns it and releases the thread at the end."""
         if not run_controls:
-            return AgentStreamResponse(source_factory(None), on_close=partial(_release_run, thread_id, lease))
+            return AgentStreamResponse(
+                source_factory(None), on_close=partial(_release_run, thread_id, lease),
+                reporter=reporter,
+            )
         control = runs.create(thread_id=thread_id, user_id=user_id)
         control.state = "preparing"
 
@@ -377,7 +404,7 @@ def build_api_router(
 
         return AgentStreamResponse(
             source_factory(control), control=control, on_close=release,
-            cleanup_seconds=110 if workspace.analysis else 25,
+            cleanup_seconds=110 if workspace.analysis else 25, reporter=reporter,
         )
 
     async def _stream_agent_payloads(
@@ -388,6 +415,7 @@ def build_api_router(
         authenticated_user_id: str,
         effective_user_message: str,
         ignored_interrupt_ids: set[str] | None = None,
+        reporter: RunReporter | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Stream one new or resumed graph invocation using LangGraph v2 events."""
 
@@ -409,6 +437,7 @@ def build_api_router(
                 # Protect a checkpointed approval even if this process is killed
                 # before reconciliation. Normal completion/cancellation clears it.
                 files.store.mark_paused(files.workspace_id, True)
+        paused = False
         try:
             yield events.status_event(events.PHASE_THINKING, "Thinking…")
 
@@ -419,9 +448,18 @@ def build_api_router(
                 version="v2",
             ):
                 async for payload in processor.process_event(stream_event):
+                    paused = paused or payload.get("type") in (
+                        "approval_required",
+                        "clarification_required",
+                    )
                     yield payload
                 for artifact in artifact_store.drain_events(authenticated_user_id, thread_id):
                     yield artifact
+            if paused and reporter is not None:
+                # A turn can pause for several things at once; report the one
+                # the client is shown. An unclaimed one was already an error.
+                with suppress(ResumeError):
+                    reporter.shown(await _shown_interrupt(agent, kwargs["config"]))
 
         finally:
             if filesystem is not None:
@@ -507,13 +545,14 @@ def build_api_router(
         attachments: Sequence[UploadFile] | None = None,
         control: Any = None,
         level: str | None = None,
+        reporter: RunReporter | None = None,
     ) -> PreparedAgentInvocation:
         """Prepare LangGraph invocation kwargs for JSON and multipart requests."""
 
         # The config is built first because staging uploads has to read the
         # thread's existing `/inputs` state, and that read must use the config
         # the run will use.
-        run = AgentInputHandler.build_run_context(
+        run, tracing = AgentInputHandler.build_traced_run_context(
             thread_id=thread_id,
             user_id=user_id,
             provider=provider,
@@ -522,6 +561,9 @@ def build_api_router(
             control=control,
             level=level,
         )
+        if reporter is not None:
+            # From here on the run is reported, even if preparing it fails.
+            reporter.tracing = tracing
         # The run stays "preparing" until the graph is about to start: it takes
         # no instructions yet, and a run stopped or refused before then never
         # reached the graph, so finalizing it must not write the thread's history.
@@ -611,6 +653,7 @@ def build_api_router(
         agent_id: str,
         attachments: Sequence[UploadFile] | None = None,
         control: Any = None,
+        reporter: RunReporter | None = None,
     ) -> AsyncGenerator[str, None]:
         """Generate a stream of SSE payloads from the agent."""
 
@@ -635,6 +678,7 @@ def build_api_router(
                 attachments=attachments,
                 control=control,
                 level=user_input.level,
+                reporter=reporter,
             )
             kwargs = prepared.kwargs
             run_id = prepared.run_id
@@ -670,6 +714,7 @@ def build_api_router(
                 run_id=run_id,
                 authenticated_user_id=authenticated_user_id,
                 effective_user_message=prepared.effective_user_message,
+                reporter=reporter,
             ):
                 yield _sse(payload)
 
@@ -687,6 +732,8 @@ def build_api_router(
                 logger.exception("Unexpected error in message generator")
             else:
                 log_model_failure(logger, "stream", exc)
+                if reporter is not None:
+                    reporter.provider_failed(exc)
             yield _sse(events.error_event(safe_message or "Internal server error"))
 
     async def resume_generator(
@@ -694,6 +741,7 @@ def build_api_router(
         authenticated_user_id: str,
         agent_id: str,
         control: Any = None,
+        reporter: RunReporter | None = None,
     ) -> AsyncGenerator[str, None]:
         """Resume one verified LangGraph interrupt and stream the remaining turn."""
 
@@ -702,7 +750,7 @@ def build_api_router(
             # One checkpoint read serves both the turn's level and the
             # interrupt this reply answers.
             snapshot = await agent.aget_state({"configurable": {"thread_id": payload.thread_id}})
-            run = AgentInputHandler.build_run_context(
+            run, tracing = AgentInputHandler.build_traced_run_context(
                 thread_id=payload.thread_id,
                 user_id=authenticated_user_id,
                 provider=payload.provider,
@@ -713,6 +761,8 @@ def build_api_router(
                 # client has selected now.
                 level=recorded_turn_level(snapshot),
             )
+            if reporter is not None:
+                reporter.tracing = tracing
             if control is not None:
                 control.agent, control.config = agent, run.config
                 control.check()
@@ -744,6 +794,7 @@ def build_api_router(
                 authenticated_user_id=authenticated_user_id,
                 effective_user_message="",
                 ignored_interrupt_ids={payload.interrupt_id},
+                reporter=reporter,
             ):
                 yield _sse(item)
         except ResumeError as exc:
@@ -756,6 +807,8 @@ def build_api_router(
                 logger.exception("Unexpected error resuming an interrupted turn")
             else:
                 log_model_failure(logger, "resume", exc)
+                if reporter is not None:
+                    reporter.provider_failed(exc)
             yield _sse(events.error_event(safe_message or "Unable to resume this turn"))
 
     @router.post(
@@ -776,6 +829,7 @@ def build_api_router(
         absent a new thread is created and reported by the first event.
         """
 
+        reporter = RunReporter("stream")
         if user_input.selected_files is not None:
             raise HTTPException(422, SELECTED_FILES_REMOVED)
         if invocation_guard is not None:
@@ -787,8 +841,10 @@ def build_api_router(
         # The response owns the run: however it ends, the agent is stopped
         # and cleaned up before the thread is released.
         return _response(
-            lambda control: message_generator(user_input, str(user.id), resolved, control=control),
-            user_input.thread_id, str(user.id), lease,
+            lambda control: message_generator(
+                user_input, str(user.id), resolved, control=control, reporter=reporter
+            ),
+            user_input.thread_id, str(user.id), lease, reporter,
         )
 
     @router.post(
@@ -815,6 +871,7 @@ def build_api_router(
     ) -> EventSourceResponse:
         """Stream an agent response from multipart form data and validated attachments."""
 
+        reporter = RunReporter("stream")
         if _form_field(selected_files):
             raise HTTPException(422, SELECTED_FILES_REMOVED)
         user_input = StreamInput(message=message, thread_id=_form_field(thread_id))
@@ -844,8 +901,9 @@ def build_api_router(
                 resolved,
                 attachments=attachments,
                 control=control,
+                reporter=reporter,
             ),
-            user_input.thread_id, str(user.id), lease,
+            user_input.thread_id, str(user.id), lease, reporter,
         )
 
     @router.post(
@@ -862,6 +920,7 @@ def build_api_router(
     ) -> EventSourceResponse:
         """Resume a pending interrupt after an authenticated reply."""
 
+        reporter = RunReporter("resume")
         if invocation_guard is not None:
             await invocation_guard(user, getattr(payload, "provider", None))
         resolved = _resolve_agent_id(agent_id)
@@ -878,8 +937,10 @@ def build_api_router(
             _release_run(payload.thread_id, lease)
             raise
         return _response(
-            lambda control: resume_generator(payload, str(user.id), resolved, control=control),
-            payload.thread_id, str(user.id), lease,
+            lambda control: resume_generator(
+                payload, str(user.id), resolved, control=control, reporter=reporter
+            ),
+            payload.thread_id, str(user.id), lease, reporter,
         )
 
     @router.get("/threads/{thread_id}/pending-approval")
@@ -914,13 +975,9 @@ def build_api_router(
         )
         empty: dict[str, Any] = {"approval": None, "clarification": None}
         try:
-            pending = await first_pending_interrupt(agent, run.config)
+            payload = await _shown_interrupt(agent, run.config)
         except ResumeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if pending is None:
-            return empty
-        interrupt, _kind = pending
-        payload = interrupt_event(interrupt)
         if payload is None:
             return empty
         # A client that only knows approvals still finds one under "approval".

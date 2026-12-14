@@ -33,6 +33,7 @@ __all__ = [
     "RedactingFormatter",
     "bind_log_context",
     "configure_logging",
+    "current_request_id",
     "get_logger",
     "log_model_failure",
     "redact",
@@ -141,6 +142,21 @@ def bind_log_context(*, request_id: str = "-", user_id: str = "-") -> Iterator[L
         yield context
     finally:
         _log_context.reset(token)
+
+
+def current_request_id() -> str | None:
+    """Return the id of the request or job being handled.
+
+    Lets a tracer record the id an administrator sees in the logs.
+
+    Returns:
+        The id, or None outside a request or job.
+    """
+
+    context = _log_context.get()
+    if context is None or context.request_id == "-":
+        return None
+    return context.request_id
 
 
 def set_log_user(user_id: object) -> None:
