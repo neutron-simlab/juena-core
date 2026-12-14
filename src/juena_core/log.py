@@ -61,6 +61,9 @@ _LIBRARY_LEVEL = logging.WARNING
 _configured_level: int | None = None
 _exception_messages = False
 
+#: Logger namespaces :func:`silence` discards.
+_silenced: set[str] = set()
+
 
 def _get_log_level(level: int | str | None = None) -> int:
     """Convert a level to its logging constant.
@@ -327,8 +330,12 @@ class RedactingFormatter(logging.Formatter):
         return f"{first} [req={request_id} user={user_id}]{newline}{rest}"
 
 
+def _in_namespace(name: str, namespace: str) -> bool:
+    return name == namespace or name.startswith(f"{namespace}.")
+
+
 def _is_app_logger(name: str) -> bool:
-    return any(name == root or name.startswith(f"{root}.") for root in _APP_LOGGERS)
+    return any(_in_namespace(name, root) for root in _APP_LOGGERS)
 
 
 class _LevelPolicy(logging.Filter):
@@ -346,6 +353,17 @@ class _LevelPolicy(logging.Filter):
         return record.levelno >= max(level, _LIBRARY_LEVEL)
 
 
+class _SilencedFilter(logging.Filter):
+    """Drop records from a namespace :func:`silence` named.
+
+    On every handler core manages, so a child logger that writes through its
+    own handler instead of propagating is silenced too.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        return not any(_in_namespace(record.name, name) for name in _silenced)
+
+
 def _owned(handler: logging.Handler) -> bool:
     return isinstance(handler.formatter, RedactingFormatter)
 
@@ -354,16 +372,16 @@ def _adopt(handler: logging.Handler) -> None:
     """Bring a handler under the shared format, context and level policy."""
 
     handler.setFormatter(RedactingFormatter(fmt=LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
-    if not any(isinstance(item, _ContextFilter) for item in handler.filters):
-        handler.addFilter(_ContextFilter())
-    if not any(isinstance(item, _LevelPolicy) for item in handler.filters):
-        handler.addFilter(_LevelPolicy())
+    for kind in (_SilencedFilter, _ContextFilter, _LevelPolicy):
+        if not any(isinstance(item, kind) for item in handler.filters):
+            handler.addFilter(kind())
 
 
 def _make_handler(level: int = logging.NOTSET) -> logging.StreamHandler:
     handler = logging.StreamHandler()
     handler.setLevel(level)
     handler.setFormatter(RedactingFormatter(fmt=LOG_FORMAT, datefmt=LOG_DATE_FORMAT))
+    handler.addFilter(_SilencedFilter())
     handler.addFilter(_ContextFilter())
     return handler
 
@@ -528,10 +546,15 @@ def silence(*names: str) -> None:
     logs assertions when verification fails. The application logs its own
     fixed reason codes instead.
 
+    Every handler core manages also drops these namespaces, so a child logger
+    with its own console handler is silent as well, provided it existed when
+    :func:`configure_logging` brought that handler under management.
+
     Args:
         names: Logger names.
     """
 
+    _silenced.update(names)
     for name in names:
         logger = logging.getLogger(name)
         logger.handlers = [logging.NullHandler()]

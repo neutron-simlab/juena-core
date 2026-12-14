@@ -111,3 +111,33 @@ def test_security_events_stay_at_info_whoever_creates_their_logger_first() -> No
 
     assert len(lines) == 1, lines
     assert "juena.security - INFO - login.success user_id=user-1 [req=- user=-]" in lines[0]
+
+
+@pytest.mark.parametrize("silence_first", [False, True])
+def test_a_silenced_librarys_child_with_its_own_handler_writes_nothing(
+    silence_first: bool,
+) -> None:
+    """A SAML library's prose can name a person even after redaction."""
+
+    steps = ['configure_logging("DEBUG")', 'silence("fakesaml")']
+    if silence_first:
+        steps.reverse()
+    lines = stderr_lines(
+        f"""
+        import logging
+        child = logging.getLogger("fakesaml.response")
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        child.addHandler(handler)
+        child.propagate = False
+        from juena_core.log import configure_logging, silence
+        {steps[0]}
+        {steps[1]}
+        child.warning("subject Ada Lovelace signed in")
+        child.error("verification failed for Ada Lovelace")
+        logging.getLogger("fakesaml").error("parent: Ada Lovelace")
+        logging.getLogger("fakesaml.response.deeper").error("grandchild: Ada Lovelace")
+        """
+    )
+
+    assert lines == []

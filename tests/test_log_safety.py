@@ -102,6 +102,7 @@ def root_logging():
         for handler in logger.handlers
     ]
     saved_globals = (log_module._configured_level, log_module._exception_messages)
+    saved_silenced = set(log_module._silenced)
     yield
     for logger, level, handlers, filters, propagate in saved_loggers:
         logger.setLevel(level)
@@ -113,6 +114,8 @@ def root_logging():
         handler.setFormatter(formatter)
         handler.filters = filters
     log_module._configured_level, log_module._exception_messages = saved_globals
+    log_module._silenced.clear()
+    log_module._silenced.update(saved_silenced)
 
 
 def root_handler() -> logging.Handler:
