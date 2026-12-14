@@ -296,6 +296,32 @@ async def test_a_live_session_of_an_inactive_user_is_refused_like_an_unknown_one
 
 
 @pytest.mark.asyncio
+async def test_an_account_deactivated_elsewhere_is_refused_though_its_user_is_loaded(
+    db_session,
+) -> None:
+    """The request's session still holds the user, loaded while active.
+
+    Core's sessions keep loaded attributes across commits, and a query does
+    not overwrite them, so the held ``User`` still says active.
+    """
+
+    principal = await _principal(db_session)
+    token = await create_auth_session(db_session, principal)
+    await db_session.commit()
+    await session_principal(session_token=token, session=db_session)
+    held = await db_session.get(User, principal.id)
+    async with connection_module.get_session_factory()() as other:
+        await _deactivate(other, principal)
+    assert held.is_active is True, "the held user should still say active"
+
+    status_code, detail, logged = await _refusal(db_session, token)
+
+    assert (status_code, detail) == (401, "Invalid or expired session")
+    assert logged.count("session.refused_inactive") == 1
+    assert f"WARNING - session.refused_inactive user_id={principal.id}" in logged
+
+
+@pytest.mark.asyncio
 async def test_a_dead_session_of_an_inactive_user_logs_no_refusal(db_session) -> None:
     """Only a session that would otherwise work says the account is still in use."""
 

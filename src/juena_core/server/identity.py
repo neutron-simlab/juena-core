@@ -306,8 +306,11 @@ async def session_principal(
         )
 
     now = utc_now()
+    # ``is_active`` is selected as its own column: a ``User`` this session
+    # already holds keeps its loaded attributes, so ``user.is_active`` could
+    # still say active after another session deactivated the account.
     result = await session.execute(
-        select(AuthSession, User)
+        select(AuthSession, User, User.is_active)
         .join(User, User.id == AuthSession.user_id)
         .where(
             AuthSession.token_hash == hash_session_token(session_token),
@@ -316,7 +319,7 @@ async def session_principal(
         )
     )
     row = result.one_or_none()
-    if row is not None and not row[1].is_active:
+    if row is not None and not row[2]:
         # A live session of a deactivated account gets the same answer as an
         # unknown one, but an administrator can see that it is still in use.
         security_event("session.refused_inactive", level=logging.WARNING, user_id=row[1].id)
@@ -325,7 +328,7 @@ async def session_principal(
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session"
         )
-    auth_session, user = row
+    auth_session, user, _ = row
     auth_session.last_seen_at = now
     await session.commit()
     set_log_user(user.id)
