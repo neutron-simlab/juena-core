@@ -14,6 +14,7 @@ import asyncio
 import json
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, get_args
@@ -189,6 +190,28 @@ def _sse(payload: dict[str, Any]) -> str:
     """Serialise one SSE payload; ``EventSourceResponse`` adds the framing."""
 
     return json.dumps(payload)
+
+
+async def _shown_interrupt(agent: CompiledStateGraph, config: Any) -> dict[str, Any] | None:
+    """Return the pending question or approval a client is shown.
+
+    The one rule for ``/pending-interrupt`` and for the paused outcome the
+    tracer is told, so both name the same next action when a turn pauses for
+    several things at once.
+
+    Args:
+        agent: The compiled graph.
+        config: The run's config, naming the thread.
+
+    Returns:
+        The interrupt's SSE payload, or None when nothing is pending.
+
+    Raises:
+        ResumeError: Interrupts are pending, but no registered kind claims any.
+    """
+
+    pending = await first_pending_interrupt(agent, config)
+    return interrupt_event(pending[0]) if pending is not None else None
 
 
 def _sse_response_example() -> dict[int | str, Any]:
@@ -392,6 +415,7 @@ def build_api_router(
         authenticated_user_id: str,
         effective_user_message: str,
         ignored_interrupt_ids: set[str] | None = None,
+        reporter: RunReporter | None = None,
     ) -> AsyncGenerator[dict[str, Any], None]:
         """Stream one new or resumed graph invocation using LangGraph v2 events."""
 
@@ -413,6 +437,7 @@ def build_api_router(
                 # Protect a checkpointed approval even if this process is killed
                 # before reconciliation. Normal completion/cancellation clears it.
                 files.store.mark_paused(files.workspace_id, True)
+        paused = False
         try:
             yield events.status_event(events.PHASE_THINKING, "Thinking…")
 
@@ -423,9 +448,18 @@ def build_api_router(
                 version="v2",
             ):
                 async for payload in processor.process_event(stream_event):
+                    paused = paused or payload.get("type") in (
+                        "approval_required",
+                        "clarification_required",
+                    )
                     yield payload
                 for artifact in artifact_store.drain_events(authenticated_user_id, thread_id):
                     yield artifact
+            if paused and reporter is not None:
+                # A turn can pause for several things at once; report the one
+                # the client is shown. An unclaimed one was already an error.
+                with suppress(ResumeError):
+                    reporter.shown(await _shown_interrupt(agent, kwargs["config"]))
 
         finally:
             if filesystem is not None:
@@ -680,6 +714,7 @@ def build_api_router(
                 run_id=run_id,
                 authenticated_user_id=authenticated_user_id,
                 effective_user_message=prepared.effective_user_message,
+                reporter=reporter,
             ):
                 yield _sse(payload)
 
@@ -759,6 +794,7 @@ def build_api_router(
                 authenticated_user_id=authenticated_user_id,
                 effective_user_message="",
                 ignored_interrupt_ids={payload.interrupt_id},
+                reporter=reporter,
             ):
                 yield _sse(item)
         except ResumeError as exc:
@@ -939,13 +975,9 @@ def build_api_router(
         )
         empty: dict[str, Any] = {"approval": None, "clarification": None}
         try:
-            pending = await first_pending_interrupt(agent, run.config)
+            payload = await _shown_interrupt(agent, run.config)
         except ResumeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
-        if pending is None:
-            return empty
-        interrupt, _kind = pending
-        payload = interrupt_event(interrupt)
         if payload is None:
             return empty
         # A client that only knows approvals still finds one under "approval".

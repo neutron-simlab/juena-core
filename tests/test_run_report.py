@@ -26,17 +26,21 @@ from langchain.agents import create_agent
 from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.types import Command, interrupt
 from test_steering import ScriptedModel
 
 from juena_core import tracing
 from juena_core.agents.ask_user import build_ask_user_tool
 from juena_core.artifacts import ArtifactStore, set_artifact_store_for_tests
 from juena_core.log import RedactingFormatter, bind_log_context, current_request_id
+from juena_core.server import interrupts as interrupts_module
 from juena_core.server.api import endpoints
 from juena_core.server.database.connection import get_db_session
+from juena_core.server.interrupts import register_interrupt_kind
 from juena_core.server.run_control import RunRegistry
 from juena_core.server.service import RequestLogContext
 from juena_core.server.streaming import run_report
+from juena_core.server.streaming.events import approval_required_event
 from juena_core.server.streaming.own_task import AgentStreamResponse
 from juena_core.server.streaming.run_report import RunReporter
 from juena_core.tracing import RunReport, RunTracing, configure_tracing, report_run
@@ -335,6 +339,56 @@ async def test_a_question_pauses_the_turn_and_its_answer_is_reported_as_a_resume
 
 @pytest.mark.asyncio
 @MODES
+@pytest.mark.parametrize("approval_first", [True, False], ids=["approval-first", "question-first"])
+async def test_a_turn_paused_for_approval_and_question_reports_what_the_client_is_shown(
+    configured, reports, make_app, monkeypatch, run_controls, approval_first
+) -> None:
+    monkeypatch.setattr(interrupts_module, "_interrupt_kinds", dict(interrupts_module._interrupt_kinds))
+    register_interrupt_kind(
+        "test_approval",
+        event=lambda pending: (
+            approval_required_event(pending.id, pending.value)
+            if pending.value.get("kind") == "test_approval"
+            else None
+        ),
+        resume=lambda **kwargs: Command(resume={}),
+    )
+
+    @tool
+    def plot() -> str:
+        """Ask for approval to run the plot."""
+        interrupt(
+            {
+                "kind": "test_approval",
+                "action_requests": [{"name": "execute", "args": {}, "description": "Plot"}],
+                "review_configs": [{"allowed_decisions": ["approve", "reject"]}],
+            }
+        )
+        return "plotted"
+
+    calls = [
+        {"name": "plot", "args": {}, "id": "plot-1"},
+        {"name": "ask_user", "args": {"question": "Which range?"}, "id": "ask-1"},
+    ]
+    graph = create_agent(
+        ScriptedModel(
+            responses=[AIMessage(content="", tool_calls=calls if approval_first else calls[::-1])]
+        ),
+        tools=[plot, build_ask_user_tool("juena")],
+        checkpointer=InMemorySaver(),
+    )
+    async with make_app(graph, run_controls=run_controls) as client:
+        response = await client.post("/juena/stream", json={"thread_id": "t", "message": "go"})
+        shown = (await client.get("/threads/t/pending-interrupt?agent_id=juena")).json()
+
+    assert "approval_required" in response.text and "clarification_required" in response.text
+    [slot] = [name for name, value in shown.items() if value is not None]
+    [(report, _)] = reports
+    assert report.outcome == {"approval": "awaiting_approval", "clarification": "awaiting_answer"}[slot]
+
+
+@pytest.mark.asyncio
+@MODES
 @pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])
 async def test_a_failing_report_callback_leaves_the_turn_intact(
     configured, monkeypatch, make_app, run_controls, error
@@ -406,6 +460,38 @@ async def test_the_first_answer_is_timed_when_handed_to_the_server_not_when_prod
 
 
 @pytest.mark.asyncio
+async def test_leading_whitespace_does_not_start_the_first_answer_clock() -> None:
+    produced = [
+        {"type": "token", "content": " \n"},
+        {"type": "token", "content": "hello"},
+    ]
+
+    async def source():
+        yield json.dumps(produced[0])
+        await asyncio.sleep(0.2)
+        yield json.dumps(produced[1])
+
+    seen: list[RunReport] = []
+    reporter = RunReporter("stream")
+    reporter.tracing = RunTracing(on_finished=seen.append)
+    response = AgentStreamResponse(source(), on_close=lambda: None, reporter=reporter)
+    sent: list[dict] = []
+
+    async def send(message) -> None:
+        for line in message.get("body", b"").splitlines():
+            if line.startswith(b"data: "):
+                sent.append(json.loads(line[len(b"data: ") :]))
+
+    await response(_scope(), _never_disconnects, send)
+
+    [report] = seen
+    assert report.server_first_answer_seconds is not None
+    assert report.server_first_answer_seconds >= 0.2
+    # Detection only: what was streamed is sent unchanged.
+    assert sent == produced
+
+
+@pytest.mark.asyncio
 async def test_a_cancelled_response_stays_cancelled_when_the_callback_raises_cancelled() -> None:
     first_sent = asyncio.Event()
 
@@ -444,8 +530,11 @@ async def test_a_cancelled_response_stays_cancelled_when_the_callback_raises_can
     [
         ({"type": "token", "content": "Hello"}, True),
         ({"type": "token", "content": ""}, False),
+        ({"type": "token", "content": " \n\t"}, False),
+        ({"type": "token", "content": "\n hi"}, True),
         ({"type": "message", "content": {"type": "ai", "content": "Answer"}}, True),
         ({"type": "message", "content": {"type": "ai", "content": ""}}, False),
+        ({"type": "message", "content": {"type": "ai", "content": "  \n"}}, False),
         ({"type": "message", "content": {"type": "tool", "content": "result"}}, False),
         ({"type": "status", "content": "Thinking…"}, False),
         ("not a payload", False),

@@ -26,24 +26,33 @@ _PAUSED: dict[str, RunOutcome] = {
 }
 
 
+def _has_text(value: Any) -> bool:
+    """Whether ``value`` is a string with something other than whitespace."""
+
+    return isinstance(value, str) and bool(value.strip())
+
+
 def _is_answer(payload: Any) -> bool:
     """Whether ``payload`` shows the user answer text.
+
+    Leading whitespace a model streams first shows nothing, so it does not
+    count. Only detection: the payload is sent exactly as produced.
 
     Args:
         payload: One stream payload.
 
     Returns:
-        True for a non-empty answer token or answer message.
+        True for an answer token or answer message with visible text.
     """
 
     if not isinstance(payload, dict):
         return False
     kind = payload.get("type")
     if kind == "token":
-        return bool(payload.get("content"))
+        return _has_text(payload.get("content"))
     if kind == "message":
         message = payload.get("content") or {}
-        return message.get("type") == "ai" and bool(message.get("content"))
+        return message.get("type") == "ai" and _has_text(message.get("content"))
     return False
 
 
@@ -92,6 +101,20 @@ class RunReporter:
         if kind == "error":
             self._failed = True
         elif kind in _PAUSED:
+            self._paused = _PAUSED[kind]
+
+    def shown(self, payload: dict[str, Any] | None) -> None:
+        """Note the pending interrupt the client is shown after a pause.
+
+        Chosen by ``/pending-interrupt``'s rule, so the paused outcome names the
+        same next action even when the turn paused for several things.
+
+        Args:
+            payload: The interrupt's SSE payload, or None.
+        """
+
+        kind = payload.get("type") if payload is not None else None
+        if kind in _PAUSED:
             self._paused = _PAUSED[kind]
 
     def ended(self, state: str) -> None:
