@@ -81,6 +81,15 @@ class RunReporter:
         self._task_state: str | None = None
         self._reported = False
 
+    @property
+    def wanted(self) -> bool:
+        """Whether a tracer callback will receive the report.
+
+        Extra work done only for the report is skipped when nobody gets it.
+        """
+
+        return self.tracing is not None and self.tracing.on_finished is not None
+
     def provider_failed(self, exc: BaseException) -> None:
         """Note that the application mapped the run's error to a message.
 

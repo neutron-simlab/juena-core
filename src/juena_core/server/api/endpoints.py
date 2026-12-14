@@ -14,7 +14,6 @@ import asyncio
 import json
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
-from contextlib import suppress
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, get_args
@@ -455,11 +454,17 @@ def build_api_router(
                     yield payload
                 for artifact in artifact_store.drain_events(authenticated_user_id, thread_id):
                     yield artifact
-            if paused and reporter is not None:
+            if paused and reporter is not None and reporter.wanted:
                 # A turn can pause for several things at once; report the one
-                # the client is shown. An unclaimed one was already an error.
-                with suppress(ResumeError):
+                # the client is shown. This read is for the tracer only, so
+                # its failure must not fail a valid pause: the report then
+                # keeps the pause seen in the stream.
+                try:
                     reporter.shown(await _shown_interrupt(agent, kwargs["config"]))
+                except Exception as exc:  # noqa: BLE001 - a tracer-only read must not fail the turn
+                    logger.warning(
+                        "tracing.pause_lookup_failed error_class=%s", type(exc).__name__
+                    )
 
         finally:
             if filesystem is not None:

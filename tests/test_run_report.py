@@ -141,6 +141,7 @@ def make_app(monkeypatch, tmp_path):
             transport=httpx.ASGITransport(app=app), base_url="http://fixture"
         )
         client.registry = registry
+        client.asgi_app = app
         return client
 
     yield build
@@ -149,6 +150,20 @@ def make_app(monkeypatch, tmp_path):
 
 def _answering(*messages: AIMessage):
     return create_agent(ScriptedModel(responses=list(messages)), tools=[], checkpointer=InMemorySaver())
+
+
+def _asking_graph():
+    """A graph that asks the user a question, then answers."""
+
+    ask = AIMessage(
+        content="",
+        tool_calls=[{"name": "ask_user", "args": {"question": "Which range?"}, "id": "ask-1"}],
+    )
+    return create_agent(
+        ScriptedModel(responses=[ask, AIMessage(content="Using the low range.")]),
+        tools=[build_ask_user_tool("juena")],
+        checkpointer=InMemorySaver(),
+    )
 
 
 def _blocked_graph(entered: asyncio.Event):
@@ -303,16 +318,7 @@ async def test_a_stopped_turn_reports_what_the_run_registry_recorded(
 async def test_a_question_pauses_the_turn_and_its_answer_is_reported_as_a_resume(
     configured, reports, make_app, run_controls
 ) -> None:
-    ask = AIMessage(
-        content="",
-        tool_calls=[{"name": "ask_user", "args": {"question": "Which range?"}, "id": "ask-1"}],
-    )
-    graph = create_agent(
-        ScriptedModel(responses=[ask, AIMessage(content="Using the low range.")]),
-        tools=[build_ask_user_tool("juena")],
-        checkpointer=InMemorySaver(),
-    )
-    async with make_app(graph, run_controls=run_controls) as client:
+    async with make_app(_asking_graph(), run_controls=run_controls) as client:
         paused = await client.post("/juena/stream", json={"thread_id": "t", "message": "fit"})
         assert "clarification_required" in paused.text
         pending = (await client.get("/threads/t/pending-interrupt?agent_id=juena")).json()
@@ -385,6 +391,110 @@ async def test_a_turn_paused_for_approval_and_question_reports_what_the_client_i
     [slot] = [name for name, value in shown.items() if value is not None]
     [(report, _)] = reports
     assert report.outcome == {"approval": "awaiting_approval", "clarification": "awaiting_answer"}[slot]
+
+
+@pytest.mark.asyncio
+@MODES
+async def test_a_failed_pause_lookup_keeps_the_question_and_the_turn(
+    configured, reports, make_app, monkeypatch, run_controls
+) -> None:
+    real = endpoints._shown_interrupt
+    calls: list[int] = []
+
+    async def times_out_once(agent, config):
+        calls.append(1)
+        if len(calls) == 1:
+            raise TimeoutError
+        return await real(agent, config)
+
+    monkeypatch.setattr(endpoints, "_shown_interrupt", times_out_once)
+    async with make_app(_asking_graph(), run_controls=run_controls) as client:
+        response = await client.post("/juena/stream", json={"thread_id": "t", "message": "fit"})
+        shown = (await client.get("/threads/t/pending-interrupt?agent_id=juena")).json()
+
+    assert len(calls) == 2, "the tracer's read failed, then the route's succeeded"
+    assert "clarification_required" in response.text
+    assert '"type": "error"' not in response.text
+    assert shown["clarification"] is not None
+    if run_controls:
+        assert _final_state(response.text) == "paused"
+    [(report, _)] = reports
+    assert report.outcome == "awaiting_answer"
+
+
+@pytest.mark.asyncio
+@MODES
+@pytest.mark.parametrize("hook", ["none", "without-callback"])
+async def test_without_a_report_callback_the_pause_is_not_looked_up(
+    configured, make_app, monkeypatch, run_controls, hook
+) -> None:
+    monkeypatch.setattr(tracing, "_hook", None)
+    if hook == "without-callback":
+        configure_tracing(lambda *, thread_id, user_id: RunTracing())
+    calls: list[int] = []
+
+    async def counted(agent, config):
+        calls.append(1)
+        raise AssertionError("looked up for nobody")
+
+    monkeypatch.setattr(endpoints, "_shown_interrupt", counted)
+    async with make_app(_asking_graph(), run_controls=run_controls) as client:
+        response = await client.post("/juena/stream", json={"thread_id": "t", "message": "fit"})
+
+    assert "clarification_required" in response.text
+    assert '"type": "error"' not in response.text
+    assert calls == []
+
+
+@pytest.mark.asyncio
+@MODES
+async def test_a_client_leaving_during_the_pause_lookup_still_cancels_the_run(
+    configured, reports, make_app, monkeypatch, run_controls
+) -> None:
+    entered = asyncio.Event()
+
+    async def blocked(agent, config):
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(endpoints, "_shown_interrupt", blocked)
+    async with make_app(_asking_graph(), run_controls=run_controls) as client:
+        app = client.asgi_app
+    body = json.dumps({"thread_id": "t", "message": "fit"}).encode()
+    gone = asyncio.Event()
+    requested: list[bool] = []
+
+    async def receive() -> dict:
+        if not requested:
+            requested.append(True)
+            return {"type": "http.request", "body": body, "more_body": False}
+        await gone.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message) -> None:
+        pass
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/juena/stream",
+        "raw_path": b"/juena/stream",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"host", b"fixture")],
+        "client": ("127.0.0.1", 1),
+        "server": ("fixture", 80),
+    }
+    served = asyncio.create_task(app(scope, receive, send))
+    await asyncio.wait_for(entered.wait(), 3)
+    gone.set()
+    await asyncio.wait_for(served, 5)
+
+    [(report, _)] = reports
+    assert report.outcome == "cancelled"
 
 
 @pytest.mark.asyncio
