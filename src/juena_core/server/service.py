@@ -29,7 +29,7 @@ from typing import Any
 from fastapi import APIRouter, FastAPI
 from pydantic import BaseModel
 from starlette.datastructures import Headers, MutableHeaders
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from juena_core.filesystem.service import ConversationFilesystem
@@ -141,6 +141,12 @@ class RequestLogContext:
     ``X-Request-ID`` so a reported failure can be found in the logs. The
     identity dependency adds the caller to the same context once known.
 
+    An exception nothing else handled is logged here, inside the request's
+    context, and answered with a plain 500 carrying the same id. Left to
+    Starlette, that response is built after this context has ended and
+    carries neither. If the response had already started, the failure is
+    logged and the connection is left for the server to close.
+
     A plain ASGI wrapper for the same reason as :class:`BrowserOriginGuard`.
     """
 
@@ -158,14 +164,28 @@ class RequestLogContext:
             return
 
         request_id = secrets.token_hex(8)
+        started = False
 
         async def send_with_id(message: dict[str, Any]) -> None:
+            nonlocal started
             if message["type"] == "http.response.start":
+                started = True
                 MutableHeaders(scope=message).append("X-Request-ID", request_id)
             await send(message)
 
         with bind_log_context(request_id=request_id):
-            await self.app(scope, receive, send_with_id)
+            try:
+                await self.app(scope, receive, send_with_id)
+            except Exception:
+                logger.exception(
+                    "request.failed method=%s path=%s response_started=%s",
+                    scope.get("method"),
+                    scope.get("path"),
+                    started,
+                )
+                if not started:
+                    response = PlainTextResponse("Internal Server Error", status_code=500)
+                    await response(scope, receive, send_with_id)
 
 
 def create_app(
