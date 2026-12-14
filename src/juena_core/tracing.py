@@ -6,12 +6,13 @@ travel in the run's ``RunnableConfig`` instead. Core builds that config, so the
 application hands core one function that says what each run should carry.
 Core never imports a tracing vendor itself.
 
-When a chat run it streams ends, core reports how it ended and when the user
-first saw answer text: the stream knows both, the tracer's callbacks do not.
+When a chat run it streams ends, core reports how it ended and when its first
+answer went out: the response knows both, the tracer's callbacks do not.
 """
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -34,8 +35,10 @@ __all__ = [
 
 logger = get_logger(__name__)
 
-#: How a chat run ended. ``provider_failed`` is an error the application's
-#: ``invocation_error`` mapper recognised; ``failed`` is any other error.
+#: How a chat run ended, as its client was told. ``provider_failed`` is an
+#: error the application's ``invocation_error`` mapper recognised, which in
+#: JüNA includes a missing or rejected personal key; ``failed`` is any other
+#: failure, including one after the answer, such as saving the history.
 RunOutcome = Literal[
     "completed",
     "awaiting_approval",
@@ -56,13 +59,21 @@ class RunReport:
         operation: ``"stream"`` for a new turn, ``"resume"`` for an answer to
             an approval or a question.
         outcome: How the run ended.
-        first_text_seconds: Seconds from the start of the request to the first
-            answer text sent to the user, or None if none was sent.
+        server_first_answer_seconds: Server time to first answer: seconds
+            from the route accepting the request (body received, caller
+            authorized) until the first answer frame was handed to the ASGI
+            server. None if no answer was sent. What the browser shows needs
+            a client-side measurement.
+        error_class: For ``provider_failed``, the exception's class name.
+        status: For ``provider_failed``, the provider's HTTP error status, if
+            it had one.
     """
 
     operation: str
     outcome: RunOutcome
-    first_text_seconds: float | None = None
+    server_first_answer_seconds: float | None = None
+    error_class: str | None = None
+    status: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -72,9 +83,9 @@ class RunTracing:
     Attributes:
         callbacks: Callback handlers added to the run's config.
         metadata: Metadata merged into the run's config.
-        on_finished: Called once with a :class:`RunReport` when a chat run
-            streamed by core's API ends. Must return quickly; an exception is
-            logged and ignored.
+        on_finished: Called once with a :class:`RunReport` when the response
+            of a chat run streamed by core's API has ended. Synchronous and
+            must return quickly; an exception is logged and ignored.
     """
 
     callbacks: Sequence[BaseCallbackHandler] = ()
@@ -159,7 +170,10 @@ def report_run(tracing: RunTracing | None, report: RunReport) -> None:
     """Tell the run's tracer how the run ended.
 
     A failing callback never fails the run: it is logged by class only, since
-    its message could quote anything the callback touched.
+    its message could quote anything the callback touched. The callback is
+    synchronous, so a ``CancelledError`` from it was raised by the callback
+    itself: a real cancellation of the request is delivered at its next
+    ``await``, after this returns, and is not affected.
 
     Args:
         tracing: What the hook returned for this run, if anything.
@@ -170,7 +184,7 @@ def report_run(tracing: RunTracing | None, report: RunReport) -> None:
         return
     try:
         tracing.on_finished(report)
-    except Exception as exc:  # noqa: BLE001 - a tracer outage must not fail the run
+    except (Exception, asyncio.CancelledError) as exc:  # noqa: BLE001 - a tracer outage must not fail the run
         logger.warning(
             "tracing.report_failed operation=%s error_class=%s",
             report.operation,

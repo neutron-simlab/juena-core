@@ -73,18 +73,27 @@ def test_hook_receives_the_run_identity_and_extends_the_config(
     assert run.config["run_id"] == run.run_id
 
 
-def test_the_run_context_keeps_what_the_hook_returned(configured, no_hook) -> None:
-    assert AgentInputHandler.build_run_context(user_id="user-1").tracing is None
+def test_the_run_context_keeps_four_fields_and_a_companion_returns_the_tracing(
+    configured, no_hook
+) -> None:
+    run, returned = AgentInputHandler.build_traced_run_context(user_id="user-1")
+    assert returned is None
 
     made = RunTracing(metadata={"session": "s"})
     configure_tracing(lambda *, thread_id, user_id: made)
-    run = AgentInputHandler.build_run_context(thread_id="thread-1", user_id="user-1")
-    config, returned = attach_tracing({"configurable": {}}, thread_id="t", user_id="u")
+    # The documented four-value unpacking keeps working.
+    config, _context, _run_id, thread_id = AgentInputHandler.build_run_context(
+        thread_id="thread-1", user_id="user-1"
+    )
+    run, returned = AgentInputHandler.build_traced_run_context(
+        thread_id="thread-1", user_id="user-1"
+    )
+    attached, from_attach = attach_tracing({"configurable": {}}, thread_id="t", user_id="u")
 
-    assert run.tracing is made
-    assert returned is made
-    assert config == with_tracing({"configurable": {}}, thread_id="t", user_id="u")
-    assert config["metadata"] == {"session": "s"}
+    assert thread_id == run.thread_id == "thread-1"
+    assert config["metadata"] == run.config["metadata"] == {"session": "s"}
+    assert returned is made and from_attach is made
+    assert attached == with_tracing({"configurable": {}}, thread_id="t", user_id="u")
 
 
 @pytest.mark.asyncio

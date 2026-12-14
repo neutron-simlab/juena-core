@@ -37,15 +37,12 @@ class AgentRunContext(NamedTuple):
         context: The runtime context passed to the graph.
         run_id: The id of this run.
         thread_id: The conversation thread the run belongs to.
-        tracing: What the application's tracing hook returned for this run,
-            or None without a hook.
     """
 
     config: RunnableConfig
     context: RuntimeModelContext
     run_id: UUID
     thread_id: str
-    tracing: RunTracing | None = None
 
 
 class AgentInputHandler:
@@ -80,10 +77,40 @@ class AgentInputHandler:
             level: The turn's thinking level. None means no level.
 
         Returns:
-            The run's config, runtime context, run id, thread id and tracing.
+            The run's config, runtime context, run id and thread id.
 
         Raises:
             ValueError: ``user_id`` is missing.
+        """
+
+        return AgentInputHandler.build_traced_run_context(
+            thread_id=thread_id,
+            user_id=user_id,
+            run_id=run_id,
+            provider=provider,
+            model=model,
+            control=control,
+            level=level,
+        )[0]
+
+    @staticmethod
+    def build_traced_run_context(
+        thread_id: str | None = None,
+        user_id: str | None = None,
+        run_id: UUID | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        control: Any = None,
+        level: str | None = None,
+    ) -> tuple[AgentRunContext, RunTracing | None]:
+        """:meth:`build_run_context`, plus what the tracing hook returned for the run.
+
+        Core's chat endpoints use it to tell the application's tracer how the
+        run ended. Same arguments and errors as :meth:`build_run_context`.
+
+        Returns:
+            The run context, and the hook's :class:`RunTracing` or None
+            without a hook.
         """
 
         run_id = run_id or uuid4()
@@ -105,7 +132,7 @@ class AgentInputHandler:
             thread_id=thread_id,
             user_id=user_id,
         )
-        return AgentRunContext(
+        run = AgentRunContext(
             config=config,
             context=RuntimeModelContext(
                 provider=provider,
@@ -120,8 +147,8 @@ class AgentInputHandler:
             ),
             run_id=run_id,
             thread_id=thread_id,
-            tracing=tracing,
         )
+        return run, tracing
 
     @staticmethod
     def build_input(

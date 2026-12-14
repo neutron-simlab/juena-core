@@ -31,8 +31,9 @@ from typing import TypeVar
 
 import anyio
 from sse_starlette import EventSourceResponse
-from starlette.types import Receive, Scope, Send
+from starlette.types import Message, Receive, Scope, Send
 from juena_core.server.run_control import RunControl
+from juena_core.server.streaming.run_report import RunReporter
 
 __all__ = ["CLEANUP_SECONDS", "AgentStreamResponse", "run_in_own_task"]
 
@@ -130,12 +131,29 @@ async def run_in_own_task(
             control.finish("failed", "Response cleanup did not finish")
 
 
+async def _observed(source: AsyncIterator[str], reporter: RunReporter) -> AsyncGenerator[str, None]:
+    """Pass ``source`` through, telling ``reporter`` what it produced and how it ended."""
+
+    try:
+        async for item in source:
+            reporter.observe(json.loads(item))
+            yield item
+    except asyncio.CancelledError:
+        reporter.ended("cancelled")
+        raise
+    except Exception:
+        reporter.ended("failed")
+        raise
+    reporter.ended("completed")
+
+
 class AgentStreamResponse(EventSourceResponse):
     """An SSE response that owns its agent run, from first event to cleanup.
 
     ``on_close`` runs last, after the run has been stopped and cleaned up.
     It runs however the response ended: finished, client gone, or server
-    stopping.
+    stopping. Just before it, the run's report goes to the tracer, because
+    only then are the run's final state and its delivery known.
     """
 
     def __init__(
@@ -145,6 +163,7 @@ class AgentStreamResponse(EventSourceResponse):
         on_close: Callable[[], None],
         cleanup_seconds: float = CLEANUP_SECONDS,
         control: RunControl | None = None,
+        reporter: RunReporter | None = None,
     ) -> None:
         """Initialize the response.
 
@@ -153,16 +172,29 @@ class AgentStreamResponse(EventSourceResponse):
             on_close: Called last, after the run has been stopped and cleaned up.
             cleanup_seconds: How long to wait for the run to unwind.
             control: The run's control, if run controls are on.
+            reporter: Collects the run's report for the tracer, if any.
         """
 
+        if reporter is not None:
+            source = _observed(source, reporter)
         super().__init__(source)
         self._source = source
         self._on_close = on_close
         self._cleanup_seconds = cleanup_seconds
         self._control = control
+        self._reporter = reporter
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Serve the response with the run in its own task, then call ``on_close``."""
+
+        reporter = self._reporter
+        if reporter is not None:
+            inner = send
+
+            async def send(message: Message) -> None:
+                await inner(message)
+                if message["type"] == "http.response.body":
+                    reporter.sent(message.get("body", b""))
 
         try:
             async with run_in_own_task(
@@ -171,4 +203,8 @@ class AgentStreamResponse(EventSourceResponse):
                 self.body_iterator = events
                 await super().__call__(scope, receive, send)
         finally:
-            self._on_close()
+            try:
+                if reporter is not None:
+                    reporter.finish(self._control.state if self._control else None)
+            finally:
+                self._on_close()
