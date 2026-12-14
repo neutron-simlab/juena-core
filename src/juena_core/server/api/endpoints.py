@@ -39,7 +39,7 @@ from juena_core.filesystem.service import ConversationFilesystem
 from juena_core.filesystem.storage import WorkspaceBusy
 from juena_core.artifacts import get_artifact_store
 from juena_core.config import settings
-from juena_core.log import get_logger
+from juena_core.log import get_logger, log_model_failure
 from juena_core.schema.interrupts import ClarificationResumeInput
 from juena_core.schema.llm_models import Provider
 from juena_core.schema.server import StreamInput, ThinkingLevel
@@ -274,7 +274,8 @@ def build_api_router(
         invocation_guard: Optional async application readiness check, receiving
             the principal and requested provider. Read-only routes bypass it.
         invocation_error: Optional mapper for safe application-specific error messages;
-            return None to retain the standard error handling.
+            return None to retain the standard error handling. A mapped error is
+            logged as ``model.call_failed`` with its class and HTTP status only.
         resume_input: The application's discriminated resume union. The
             default accepts only a clarification reply, for an application
             with no other interrupt kind.
@@ -684,6 +685,8 @@ def build_api_router(
             safe_message = invocation_error(exc) if invocation_error else None
             if safe_message is None:
                 logger.exception("Unexpected error in message generator")
+            else:
+                log_model_failure(logger, "stream", exc)
             yield _sse(events.error_event(safe_message or "Internal server error"))
 
     async def resume_generator(
@@ -751,6 +754,8 @@ def build_api_router(
             safe_message = invocation_error(exc) if invocation_error else None
             if safe_message is None:
                 logger.exception("Unexpected error resuming an interrupted turn")
+            else:
+                log_model_failure(logger, "resume", exc)
             yield _sse(events.error_event(safe_message or "Unable to resume this turn"))
 
     @router.post(

@@ -11,6 +11,7 @@ into "passed".
 
 from __future__ import annotations
 
+import asyncio
 import inspect as inspect_module
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -18,9 +19,12 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import inspect, text
+from test_log_safety import written_by
 
 from juena_core.config import CoreSettings
+from juena_core.log import SECURITY_LOGGER, bind_log_context, get_logger
 from juena_core.schema.llm_models import BlabladorModelName
 from juena_core.server import identity as identity_module
 from juena_core.server.chat.repository import (
@@ -44,6 +48,7 @@ from juena_core.server.identity import (
     revoke_sessions_for_subject,
     session_principal,
     upsert_principal,
+    upsert_principal_with_creation,
 )
 
 DSN = "postgresql://juena_core_test:juena_core_test@127.0.0.1:55432/juena_core_test"
@@ -172,6 +177,161 @@ async def test_session_round_trip_and_revocation(db_session) -> None:
     with pytest.raises(Exception) as excinfo:
         await session_principal(session_token=token, session=db_session)
     assert excinfo.value.status_code == 401
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_session_names_the_caller_in_the_log_context(db_session) -> None:
+    principal = await _principal(db_session)
+    token = await create_auth_session(db_session, principal)
+    await db_session.commit()
+
+    with bind_log_context(request_id="req-1") as context:
+        await session_principal(session_token=token, session=db_session)
+
+    assert context.user_id == str(principal.id)
+
+
+@pytest.mark.asyncio
+async def test_only_the_first_sign_in_reports_a_created_user(db_session) -> None:
+    first, created = await upsert_principal_with_creation(
+        db_session, subject="new", issuer="urn:idp"
+    )
+    await db_session.commit()
+    again, created_again = await upsert_principal_with_creation(
+        db_session, subject="new", issuer="urn:idp"
+    )
+    await db_session.commit()
+
+    assert created is True
+    assert created_again is False
+    assert again.id == first.id
+
+
+@pytest.mark.asyncio
+async def test_concurrent_first_sign_ins_create_one_user_and_both_succeed(database) -> None:
+    """The second insert waits on the first's uncommitted row, then sees it.
+
+    Without the savepoint, the loser's unique-constraint failure would end its
+    transaction, and the person's second browser would get an error.
+    """
+
+    factory = connection_module.get_session_factory()
+    async with factory() as first_session, factory() as second_session:
+        first, first_created = await upsert_principal_with_creation(
+            first_session, subject="racing", issuer="urn:idp"
+        )
+        second_task = asyncio.create_task(
+            upsert_principal_with_creation(second_session, subject="racing", issuer="urn:idp")
+        )
+        await asyncio.sleep(0.3)
+        assert not second_task.done(), "the second insert should wait on the first"
+        await first_session.commit()
+        second, second_created = await asyncio.wait_for(second_task, 5)
+        await second_session.commit()
+
+    assert (first_created, second_created) == (True, False)
+    assert second.id == first.id
+    async with factory() as session:
+        count = await session.execute(
+            text("SELECT count(*) FROM users WHERE saml_subject = 'racing'")
+        )
+        assert count.scalar_one() == 1
+
+
+@pytest.mark.asyncio
+async def test_a_rolled_back_first_sign_in_leaves_no_user(db_session) -> None:
+    _, created = await upsert_principal_with_creation(
+        db_session, subject="gone", issuer="urn:idp"
+    )
+    await db_session.rollback()
+
+    count = await db_session.execute(
+        text("SELECT count(*) FROM users WHERE saml_subject = 'gone'")
+    )
+    assert created is True
+    assert count.scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_upsert_principal_still_returns_just_the_principal(db_session) -> None:
+    """JüNA-Lab uses the result directly, as in ``alice.id``."""
+
+    principal = await upsert_principal(db_session, subject="lab", issuer="urn:idp")
+
+    assert isinstance(principal, Principal)
+    assert isinstance(principal.id, UUID)
+
+
+async def _deactivate(session, principal: Principal) -> None:
+    await session.execute(
+        text("UPDATE users SET is_active = false WHERE id = :id"), {"id": principal.id}
+    )
+    await session.commit()
+
+
+async def _refusal(session, token: str) -> tuple[int, str, str]:
+    """The public answer to ``token`` and what the security log said."""
+
+    security_logger = get_logger(SECURITY_LOGGER)
+    with written_by(security_logger) as output, pytest.raises(HTTPException) as excinfo:
+        await session_principal(session_token=token, session=session)
+    return excinfo.value.status_code, excinfo.value.detail, output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_a_live_session_of_an_inactive_user_is_refused_like_an_unknown_one(
+    db_session,
+) -> None:
+    principal = await _principal(db_session)
+    token = await create_auth_session(db_session, principal)
+    await db_session.commit()
+    await _deactivate(db_session, principal)
+
+    refused = await _refusal(db_session, token)
+    unknown = await _refusal(db_session, "no-such-token")
+
+    assert refused[:2] == unknown[:2] == (401, "Invalid or expired session")
+    assert f"WARNING - session.refused_inactive user_id={principal.id}" in refused[2]
+    assert unknown[2] == ""
+
+
+@pytest.mark.asyncio
+async def test_an_account_deactivated_elsewhere_is_refused_though_its_user_is_loaded(
+    db_session,
+) -> None:
+    """The request's session still holds the user, loaded while active.
+
+    Core's sessions keep loaded attributes across commits, and a query does
+    not overwrite them, so the held ``User`` still says active.
+    """
+
+    principal = await _principal(db_session)
+    token = await create_auth_session(db_session, principal)
+    await db_session.commit()
+    await session_principal(session_token=token, session=db_session)
+    held = await db_session.get(User, principal.id)
+    async with connection_module.get_session_factory()() as other:
+        await _deactivate(other, principal)
+    assert held.is_active is True, "the held user should still say active"
+
+    status_code, detail, logged = await _refusal(db_session, token)
+
+    assert (status_code, detail) == (401, "Invalid or expired session")
+    assert logged.count("session.refused_inactive") == 1
+    assert f"WARNING - session.refused_inactive user_id={principal.id}" in logged
+
+
+@pytest.mark.asyncio
+async def test_a_dead_session_of_an_inactive_user_logs_no_refusal(db_session) -> None:
+    """Only a session that would otherwise work says the account is still in use."""
+
+    principal = await _principal(db_session)
+    token = await create_auth_session(db_session, principal)
+    await db_session.commit()
+    await revoke_auth_session(db_session, token)
+    await _deactivate(db_session, principal)
+
+    assert await _refusal(db_session, token) == (401, "Invalid or expired session", "")
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,7 @@ Core's own code uses only ``Principal.id``, which becomes
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -20,10 +21,11 @@ from uuid import UUID
 
 from fastapi import Cookie, Depends, HTTPException, status
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from juena_core.config import settings
-from juena_core.log import get_logger
+from juena_core.log import get_logger, security_event, set_log_user
 from juena_core.server.database.connection import get_db_session, get_session_factory
 from juena_core.server.database.models import AuthSession, User, utc_now
 
@@ -34,6 +36,7 @@ __all__ = [
     "Principal",
     "hash_session_token",
     "upsert_principal",
+    "upsert_principal_with_creation",
     "create_auth_session",
     "revoke_auth_session",
     "revoke_sessions_for_subject",
@@ -103,6 +106,13 @@ def _to_principal(user: User) -> Principal:
     )
 
 
+async def _find_user(session: AsyncSession, *, issuer: str, subject: str) -> User | None:
+    result = await session.execute(
+        select(User).where(User.issuer == issuer, User.subject == subject)
+    )
+    return result.scalar_one_or_none()
+
+
 async def upsert_principal(
     session: AsyncSession,
     *,
@@ -115,7 +125,8 @@ async def upsert_principal(
 
     Takes the fields rather than an identity object, because the object that
     carries them is the application's: a SAML assertion, for example, or
-    nothing at all where :func:`local_principal` is used.
+    nothing at all where :func:`local_principal` is used. To also learn
+    whether the row was created, use :func:`upsert_principal_with_creation`.
 
     Args:
         session: The database session. Changes are flushed, not committed.
@@ -128,27 +139,66 @@ async def upsert_principal(
         The caller as a :class:`Principal`.
     """
 
-    result = await session.execute(
-        select(User).where(User.issuer == issuer, User.subject == subject)
+    principal, _ = await upsert_principal_with_creation(
+        session, subject=subject, issuer=issuer, email=email, display_name=display_name
     )
-    user = result.scalar_one_or_none()
+    return principal
+
+
+async def upsert_principal_with_creation(
+    session: AsyncSession,
+    *,
+    subject: str,
+    issuer: str,
+    email: str | None = None,
+    display_name: str | None = None,
+) -> tuple[Principal, bool]:
+    """:func:`upsert_principal`, also saying whether this call created the row.
+
+    Two first sign-ins of the same person can race. The insert runs in a
+    savepoint, so the loser updates the winner's row instead of failing, and
+    only one of them reports the row as created. Nothing is logged here: the
+    caller has not committed yet, so it logs once its commit succeeds.
+
+    Args:
+        session: The database session. Changes are flushed, not committed.
+        subject: The caller's id within the issuer.
+        issuer: The identity provider's id.
+        email: The caller's email address, if known.
+        display_name: The name to show, if known.
+
+    Returns:
+        The caller as a :class:`Principal`, and whether this call created
+        their ``users`` row.
+    """
+
+    user = await _find_user(session, issuer=issuer, subject=subject)
     now = utc_now()
+    created = False
     if user is None:
-        user = User(
-            issuer=issuer,
-            subject=subject,
-            email=email,
-            display_name=display_name,
-            last_login_at=now,
-        )
-        session.add(user)
-    else:
+        try:
+            async with session.begin_nested():
+                user = User(
+                    issuer=issuer,
+                    subject=subject,
+                    email=email,
+                    display_name=display_name,
+                    last_login_at=now,
+                )
+                session.add(user)
+            created = True
+        except IntegrityError:
+            # Another sign-in inserted this person after our read.
+            user = await _find_user(session, issuer=issuer, subject=subject)
+            if user is None:
+                raise
+    if not created:
         user.email = email
         user.display_name = display_name
         user.last_login_at = now
         user.updated_at = now
     await session.flush()
-    return _to_principal(user)
+    return _to_principal(user), created
 
 
 async def create_auth_session(session: AsyncSession, principal: Principal) -> str:
@@ -256,24 +306,32 @@ async def session_principal(
         )
 
     now = utc_now()
+    # ``is_active`` is selected as its own column: a ``User`` this session
+    # already holds keeps its loaded attributes, so ``user.is_active`` could
+    # still say active after another session deactivated the account.
     result = await session.execute(
-        select(AuthSession, User)
+        select(AuthSession, User, User.is_active)
         .join(User, User.id == AuthSession.user_id)
         .where(
             AuthSession.token_hash == hash_session_token(session_token),
             AuthSession.revoked_at.is_(None),
             AuthSession.expires_at > now,
-            User.is_active.is_(True),
         )
     )
     row = result.one_or_none()
+    if row is not None and not row[2]:
+        # A live session of a deactivated account gets the same answer as an
+        # unknown one, but an administrator can see that it is still in use.
+        security_event("session.refused_inactive", level=logging.WARNING, user_id=row[1].id)
+        row = None
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session"
         )
-    auth_session, user = row
+    auth_session, user, _ = row
     auth_session.last_seen_at = now
     await session.commit()
+    set_log_user(user.id)
     return _to_principal(user)
 
 
@@ -318,6 +376,7 @@ def local_principal(
     )
 
     async def dependency() -> Principal:
+        set_log_user(principal.id)
         return principal
 
     setattr(dependency, _FIXED_PRINCIPAL_ATTR, principal)
