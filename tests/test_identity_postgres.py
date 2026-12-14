@@ -19,10 +19,12 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
+from fastapi import HTTPException
 from sqlalchemy import inspect, text
+from test_log_safety import written_by
 
 from juena_core.config import CoreSettings
-from juena_core.log import bind_log_context
+from juena_core.log import SECURITY_LOGGER, bind_log_context, get_logger
 from juena_core.schema.llm_models import BlabladorModelName
 from juena_core.server import identity as identity_module
 from juena_core.server.chat.repository import (
@@ -46,6 +48,7 @@ from juena_core.server.identity import (
     revoke_sessions_for_subject,
     session_principal,
     upsert_principal,
+    upsert_principal_with_creation,
 )
 
 DSN = "postgresql://juena_core_test:juena_core_test@127.0.0.1:55432/juena_core_test"
@@ -115,7 +118,7 @@ async def db_session(database):
 
 
 async def _principal(session, *, subject: str = "subject-1") -> Principal:
-    principal, _ = await upsert_principal(
+    principal = await upsert_principal(
         session,
         subject=subject,
         issuer="https://idp.example/entity",
@@ -190,9 +193,13 @@ async def test_resolving_a_session_names_the_caller_in_the_log_context(db_sessio
 
 @pytest.mark.asyncio
 async def test_only_the_first_sign_in_reports_a_created_user(db_session) -> None:
-    first, created = await upsert_principal(db_session, subject="new", issuer="urn:idp")
+    first, created = await upsert_principal_with_creation(
+        db_session, subject="new", issuer="urn:idp"
+    )
     await db_session.commit()
-    again, created_again = await upsert_principal(db_session, subject="new", issuer="urn:idp")
+    again, created_again = await upsert_principal_with_creation(
+        db_session, subject="new", issuer="urn:idp"
+    )
     await db_session.commit()
 
     assert created is True
@@ -210,11 +217,11 @@ async def test_concurrent_first_sign_ins_create_one_user_and_both_succeed(databa
 
     factory = connection_module.get_session_factory()
     async with factory() as first_session, factory() as second_session:
-        first, first_created = await upsert_principal(
+        first, first_created = await upsert_principal_with_creation(
             first_session, subject="racing", issuer="urn:idp"
         )
         second_task = asyncio.create_task(
-            upsert_principal(second_session, subject="racing", issuer="urn:idp")
+            upsert_principal_with_creation(second_session, subject="racing", issuer="urn:idp")
         )
         await asyncio.sleep(0.3)
         assert not second_task.done(), "the second insert should wait on the first"
@@ -233,7 +240,9 @@ async def test_concurrent_first_sign_ins_create_one_user_and_both_succeed(databa
 
 @pytest.mark.asyncio
 async def test_a_rolled_back_first_sign_in_leaves_no_user(db_session) -> None:
-    _, created = await upsert_principal(db_session, subject="gone", issuer="urn:idp")
+    _, created = await upsert_principal_with_creation(
+        db_session, subject="gone", issuer="urn:idp"
+    )
     await db_session.rollback()
 
     count = await db_session.execute(
@@ -241,6 +250,62 @@ async def test_a_rolled_back_first_sign_in_leaves_no_user(db_session) -> None:
     )
     assert created is True
     assert count.scalar_one() == 0
+
+
+@pytest.mark.asyncio
+async def test_upsert_principal_still_returns_just_the_principal(db_session) -> None:
+    """JüNA-Lab uses the result directly, as in ``alice.id``."""
+
+    principal = await upsert_principal(db_session, subject="lab", issuer="urn:idp")
+
+    assert isinstance(principal, Principal)
+    assert isinstance(principal.id, UUID)
+
+
+async def _deactivate(session, principal: Principal) -> None:
+    await session.execute(
+        text("UPDATE users SET is_active = false WHERE id = :id"), {"id": principal.id}
+    )
+    await session.commit()
+
+
+async def _refusal(session, token: str) -> tuple[int, str, str]:
+    """The public answer to ``token`` and what the security log said."""
+
+    security_logger = get_logger(SECURITY_LOGGER)
+    with written_by(security_logger) as output, pytest.raises(HTTPException) as excinfo:
+        await session_principal(session_token=token, session=session)
+    return excinfo.value.status_code, excinfo.value.detail, output.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_a_live_session_of_an_inactive_user_is_refused_like_an_unknown_one(
+    db_session,
+) -> None:
+    principal = await _principal(db_session)
+    token = await create_auth_session(db_session, principal)
+    await db_session.commit()
+    await _deactivate(db_session, principal)
+
+    refused = await _refusal(db_session, token)
+    unknown = await _refusal(db_session, "no-such-token")
+
+    assert refused[:2] == unknown[:2] == (401, "Invalid or expired session")
+    assert f"WARNING - session.refused_inactive user_id={principal.id}" in refused[2]
+    assert unknown[2] == ""
+
+
+@pytest.mark.asyncio
+async def test_a_dead_session_of_an_inactive_user_logs_no_refusal(db_session) -> None:
+    """Only a session that would otherwise work says the account is still in use."""
+
+    principal = await _principal(db_session)
+    token = await create_auth_session(db_session, principal)
+    await db_session.commit()
+    await revoke_auth_session(db_session, token)
+    await _deactivate(db_session, principal)
+
+    assert await _refusal(db_session, token) == (401, "Invalid or expired session", "")
 
 
 @pytest.mark.asyncio

@@ -12,6 +12,7 @@ Core's own code uses only ``Principal.id``, which becomes
 from __future__ import annotations
 
 import hashlib
+import logging
 import secrets
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -24,7 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from juena_core.config import settings
-from juena_core.log import get_logger, set_log_user
+from juena_core.log import get_logger, security_event, set_log_user
 from juena_core.server.database.connection import get_db_session, get_session_factory
 from juena_core.server.database.models import AuthSession, User, utc_now
 
@@ -35,6 +36,7 @@ __all__ = [
     "Principal",
     "hash_session_token",
     "upsert_principal",
+    "upsert_principal_with_creation",
     "create_auth_session",
     "revoke_auth_session",
     "revoke_sessions_for_subject",
@@ -118,12 +120,40 @@ async def upsert_principal(
     issuer: str,
     email: str | None = None,
     display_name: str | None = None,
-) -> tuple[Principal, bool]:
+) -> Principal:
     """Record a caller's identity provider details, creating the row if new.
 
     Takes the fields rather than an identity object, because the object that
     carries them is the application's: a SAML assertion, for example, or
-    nothing at all where :func:`local_principal` is used.
+    nothing at all where :func:`local_principal` is used. To also learn
+    whether the row was created, use :func:`upsert_principal_with_creation`.
+
+    Args:
+        session: The database session. Changes are flushed, not committed.
+        subject: The caller's id within the issuer.
+        issuer: The identity provider's id.
+        email: The caller's email address, if known.
+        display_name: The name to show, if known.
+
+    Returns:
+        The caller as a :class:`Principal`.
+    """
+
+    principal, _ = await upsert_principal_with_creation(
+        session, subject=subject, issuer=issuer, email=email, display_name=display_name
+    )
+    return principal
+
+
+async def upsert_principal_with_creation(
+    session: AsyncSession,
+    *,
+    subject: str,
+    issuer: str,
+    email: str | None = None,
+    display_name: str | None = None,
+) -> tuple[Principal, bool]:
+    """:func:`upsert_principal`, also saying whether this call created the row.
 
     Two first sign-ins of the same person can race. The insert runs in a
     savepoint, so the loser updates the winner's row instead of failing, and
@@ -283,10 +313,14 @@ async def session_principal(
             AuthSession.token_hash == hash_session_token(session_token),
             AuthSession.revoked_at.is_(None),
             AuthSession.expires_at > now,
-            User.is_active.is_(True),
         )
     )
     row = result.one_or_none()
+    if row is not None and not row[1].is_active:
+        # A live session of a deactivated account gets the same answer as an
+        # unknown one, but an administrator can see that it is still in use.
+        security_event("session.refused_inactive", level=logging.WARNING, user_id=row[1].id)
+        row = None
     if row is None:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid or expired session"
