@@ -21,19 +21,20 @@ So an application's ``service.py`` is roughly::
 
 from __future__ import annotations
 
+import secrets
 from collections.abc import AsyncGenerator, Awaitable, Callable, Collection, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 
 from fastapi import APIRouter, FastAPI
 from pydantic import BaseModel
-from starlette.datastructures import Headers
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from juena_core.filesystem.service import ConversationFilesystem
 from juena_core.filesystem.api import build_filesystem_router
-from juena_core.log import get_logger
+from juena_core.log import bind_log_context, get_logger
 from juena_core.schema.interrupts import ClarificationResumeInput
 from juena_core.schema.server import HealthStatus
 from juena_core.schema.upload_limits import UploadPolicy
@@ -67,6 +68,7 @@ __all__ = [
     "ThreadWorkspace",
     "StreamPolicy",
     "BrowserOriginGuard",
+    "RequestLogContext",
     "create_app",
 ]
 
@@ -132,6 +134,40 @@ class BrowserOriginGuard:
         await self.app(scope, receive, send)
 
 
+class RequestLogContext:
+    """Give each HTTP request an id that every log line it writes carries.
+
+    The id is generated here, never taken from the client, and returned as
+    ``X-Request-ID`` so a reported failure can be found in the logs. The
+    identity dependency adds the caller to the same context once known.
+
+    A plain ASGI wrapper for the same reason as :class:`BrowserOriginGuard`.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        """Initialize the wrapper around an application.
+
+        Args:
+            app: The application to wrap.
+        """
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        request_id = secrets.token_hex(8)
+
+        async def send_with_id(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message).append("X-Request-ID", request_id)
+            await send(message)
+
+        with bind_log_context(request_id=request_id):
+            await self.app(scope, receive, send_with_id)
+
+
 def create_app(
     *,
     principal: PrincipalDependency,
@@ -162,7 +198,8 @@ def create_app(
         invocation_guard: Optional async check called with the principal and
             requested provider before a new or resumed invocation is reserved.
         invocation_error: Optional mapper for safe application-specific error messages;
-            return None to retain the standard error handling.
+            return None to retain the standard error handling. A mapped error is
+            logged as ``model.call_failed`` with its class and HTTP status only.
         resume_input: The application's discriminated resume union.
         workspace: Where a thread's staged files are materialised, if anywhere.
         filesystem: Shared persistent conversation files, independent of execution.
@@ -275,6 +312,8 @@ def create_app(
         app.include_router(build_filesystem_router(principal, filesystem, browser_origins=tuple(browser_origins)))
     for router in extra_routers:
         app.include_router(router)
+    # Outermost, so even a refused request has an id.
+    app.add_middleware(RequestLogContext)
 
     @app.get("/health")
     async def health_check() -> HealthStatus:
