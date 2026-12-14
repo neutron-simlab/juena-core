@@ -16,7 +16,12 @@ from langchain_core.runnables import RunnableLambda
 
 from juena_core import tracing
 from juena_core.server.agent.input_handler import AgentInputHandler
-from juena_core.tracing import RunTracing, configure_tracing
+from juena_core.tracing import (
+    RunTracing,
+    attach_tracing,
+    configure_tracing,
+    with_tracing,
+)
 
 
 class _Recorder(BaseCallbackHandler):
@@ -66,6 +71,20 @@ def test_hook_receives_the_run_identity_and_extends_the_config(
     assert run.config["metadata"] == {"session": run.thread_id}
     assert run.config["configurable"]["thread_id"] == run.thread_id
     assert run.config["run_id"] == run.run_id
+
+
+def test_the_run_context_keeps_what_the_hook_returned(configured, no_hook) -> None:
+    assert AgentInputHandler.build_run_context(user_id="user-1").tracing is None
+
+    made = RunTracing(metadata={"session": "s"})
+    configure_tracing(lambda *, thread_id, user_id: made)
+    run = AgentInputHandler.build_run_context(thread_id="thread-1", user_id="user-1")
+    config, returned = attach_tracing({"configurable": {}}, thread_id="t", user_id="u")
+
+    assert run.tracing is made
+    assert returned is made
+    assert config == with_tracing({"configurable": {}}, thread_id="t", user_id="u")
+    assert config["metadata"] == {"session": "s"}
 
 
 @pytest.mark.asyncio

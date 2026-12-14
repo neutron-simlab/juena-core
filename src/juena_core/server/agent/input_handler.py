@@ -22,7 +22,7 @@ from juena_core.server.chat.input_constants import (
     DISPLAY_TEXT_KEY,
 )
 from juena_core.server.chat.input_types import UploadedAttachment
-from juena_core.tracing import with_tracing
+from juena_core.tracing import RunTracing, attach_tracing
 
 logger = get_logger(__name__)
 
@@ -37,12 +37,15 @@ class AgentRunContext(NamedTuple):
         context: The runtime context passed to the graph.
         run_id: The id of this run.
         thread_id: The conversation thread the run belongs to.
+        tracing: What the application's tracing hook returned for this run,
+            or None without a hook.
     """
 
     config: RunnableConfig
     context: RuntimeModelContext
     run_id: UUID
     thread_id: str
+    tracing: RunTracing | None = None
 
 
 class AgentInputHandler:
@@ -77,7 +80,7 @@ class AgentInputHandler:
             level: The turn's thinking level. None means no level.
 
         Returns:
-            The run's config, runtime context, run id and thread id.
+            The run's config, runtime context, run id, thread id and tracing.
 
         Raises:
             ValueError: ``user_id`` is missing.
@@ -95,14 +98,15 @@ class AgentInputHandler:
             "provider": provider,
             "model": model,
         }
+        # New turns, resumes and interrupt reads all start here, so this is
+        # the one place the application's tracer is attached.
+        config, tracing = attach_tracing(
+            RunnableConfig(configurable=configurable, run_id=run_id),
+            thread_id=thread_id,
+            user_id=user_id,
+        )
         return AgentRunContext(
-            # New turns, resumes and interrupt reads all start here, so this is
-            # the one place the application's tracer is attached.
-            config=with_tracing(
-                RunnableConfig(configurable=configurable, run_id=run_id),
-                thread_id=thread_id,
-                user_id=user_id,
-            ),
+            config=config,
             context=RuntimeModelContext(
                 provider=provider,
                 model=model,
@@ -116,6 +120,7 @@ class AgentInputHandler:
             ),
             run_id=run_id,
             thread_id=thread_id,
+            tracing=tracing,
         )
 
     @staticmethod
