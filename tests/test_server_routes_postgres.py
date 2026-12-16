@@ -895,3 +895,82 @@ def test_a_resumed_turn_keeps_its_inputs_including_an_older_revision_grant(clien
     client.portal.call(pause_with_an_older_grant)
     resume(older)
     assert seen[-1] == [{"path": fit, "required": True, "revision": revision}]
+
+
+async def _asks_twice_factory(provider: str, model: str):
+    """A supervisor whose specialist asks two questions before it reports."""
+    from deepagents.backends import StateBackend
+    from deepagents.middleware.subagents import SubAgentMiddleware
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.messages import AIMessage
+
+    from juena_core.agents.ask_user import build_ask_user_tool
+    from juena_core.agents.delegation import with_delegation_boundary
+    from juena_core.agents.steering import SteeringMiddleware
+
+    class Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):  # noqa: ANN001, ANN003
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **kwargs):  # noqa: ANN001, ANN003
+            _SEEN_BY_MODELS.append([(m.type, m.content) for m in messages])
+            return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
+
+    def call(name: str, **args: object) -> AIMessage:
+        return AIMessage("", tool_calls=[{"name": name, "args": args, "id": str(uuid4())}])
+
+    specialist = create_agent(
+        Model(responses=[
+            call("ask_user", question="Which shape?", options=["Sphere", "Cylinder"]),
+            call("ask_user", question="Which q unit?"),
+            AIMessage("report"),
+        ]),
+        tools=[build_ask_user_tool("specialist")],
+        middleware=[SteeringMiddleware("specialist")],
+    )
+    boundary = with_delegation_boundary([{"name": "specialist", "description": "fits", "runnable": specialist}])
+    supervisor = create_agent(
+        Model(responses=[call("task", subagent_type="specialist", description="fit"), AIMessage("Done.")]),
+        middleware=[
+            SteeringMiddleware("supervisor"),
+            SubAgentMiddleware(backend=lambda runtime: StateBackend(runtime), subagents=boundary),
+        ],
+        checkpointer=get_checkpointer(),
+    )
+    return object(), supervisor
+
+
+_SEEN_BY_MODELS: list[list[tuple[str, str]]] = []
+
+
+def test_answered_questions_stay_in_the_history_but_are_not_sent_to_a_model(client) -> None:
+    """The specialist's questions are in no message of the conversation itself."""
+    registry_module.register_agent_factory(SIMULATOR, _asks_twice_factory, set_as_default=True)
+    _SEEN_BY_MODELS.clear()
+    thread_id = _create_chat(client, SIMULATOR)
+
+    def history() -> list[tuple[str, str | None]]:
+        messages = client.get(f"/chats/{thread_id}").json()["messages"]
+        return [(m["content"], m["custom_data"].get("answered_question", {}).get("question")) for m in messages]
+
+    def answer(text: str) -> str:
+        pending = client.get(f"/threads/{thread_id}/pending-interrupt").json()["clarification"]
+        response = client.post("/resume", json={"kind": "clarification", "thread_id": thread_id,
+                                                 "interrupt_id": pending["interrupt_id"], "answer": text})
+        assert '"type": "error"' not in response.text, response.text
+        return response.text
+
+    client.post("/stream", json={"thread_id": thread_id, "message": "Fit my data"})
+    assert history() == [("Fit my data", None)]
+
+    assert "Which q unit?" in answer("Sphere")
+    assert history() == [("Fit my data", None), ("Sphere", "Which shape?")]
+
+    assert "Done." in answer("1/Å")
+    complete = [("Fit my data", None), ("Sphere", "Which shape?"), ("1/Å", "Which q unit?"), ("Done.", None)]
+    assert history() == complete
+
+    client.post("/stream", json={"thread_id": thread_id, "message": "Thanks"})
+    assert history()[:5] == [*complete, ("Thanks", None)]
+    assert not [seen for seen in _SEEN_BY_MODELS if ("human", "Sphere") in seen]

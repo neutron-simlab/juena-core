@@ -192,11 +192,13 @@ async def load_thread_messages(thread_id: str) -> list[ChatMessage]:
     include_tool_payloads = settings().STREAM_TOOL_PAYLOADS
     messages: list[ChatMessage] = []
     values = checkpoint.get("channel_values", {})
-    # Undelivered corrections are transcript entries, never model history.
+    # Undelivered corrections and answered questions are transcript entries,
+    # never model history.
     receipts = {}
-    for receipt in values.get("unapplied_steering", []):
-        anchor = receipt.additional_kwargs["steering"].get("after_message_id")
-        receipts.setdefault(anchor, []).append(receipt)
+    for channel, key in (("unapplied_steering", "steering"), ("answered_questions", "answered_question")):
+        for receipt in values.get(channel, []):
+            anchor = receipt.additional_kwargs[key].get("after_message_id")
+            receipts.setdefault(anchor, []).append(receipt)
     transcript = []
     for message in values.get("messages", []):
         transcript.append(message)
