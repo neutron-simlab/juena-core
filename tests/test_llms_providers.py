@@ -273,3 +273,132 @@ def test_blablador_accepts_lazy_personal_key_supplier(monkeypatch):
     assert providers.get_available_providers()["blablador"] is True
     kwargs = providers._model_kwargs("blablador", "mock", 0.0, {})
     assert kwargs["api_key"] is personal_key
+
+
+# The start and end of a real deepseek-v4.1-flash-at-hzdr reply to the neutron
+# specialist (2026-12-16): its 3,960 reasoning frames are cut to the first three.
+HZDR_REPLY_FRAMES = [
+    '{"id":"chatcmpl-bbf99cf4","created":1797421576,"model":"deepseek-v4.1-flash-at-hzdr","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}',
+    '{"id":"chatcmpl-bbf99cf4","created":1797421576,"model":"deepseek-v4.1-flash-at-hzdr","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":"The"},"finish_reason":null}]}',
+    '{"id":"chatcmpl-bbf99cf4","created":1797421576,"model":"deepseek-v4.1-flash-at-hzdr","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":" task"},"finish_reason":null}]}',
+    '{"id":"chatcmpl-bbf99cf4","created":1797421576,"model":"deepseek-v4.1-flash-at-hzdr","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"reasoning_content":":"},"finish_reason":null}]}',
+    '{"id":"chatcmpl-bbf99cf4","created":1797421576,"model":"deepseek-v4.1-flash-at-hzdr","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"id":"call_1a8cee3c13474db3a9ce6d74","function":{"arguments":"","name":"ls"},"type":"function","index":0}]},"finish_reason":null}]}',
+    '{"id":"chatcmpl-bbf99cf4","created":1797421576,"model":"deepseek-v4.1-flash-at-hzdr","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"{\\"path\\": \\"/workspace\\"}"},"type":"function","index":0}]},"finish_reason":null}]}',
+    '{"id":"chatcmpl-bbf99cf4","created":1797421576,"model":"deepseek-v4.1-flash-at-hzdr","object":"chat.completion.chunk","choices":[{"finish_reason":"tool_calls","index":0,"delta":{}}]}',
+    '{"id":"chatcmpl-bbf99cf4","created":1797421576,"model":"deepseek-v4.1-flash-at-hzdr","object":"chat.completion.chunk","system_fingerprint":"vllm-0.35.0-dp8-ep-f3165e8e","choices":[],"usage":{"completion_tokens":10934,"prompt_tokens":4201,"total_tokens":15135,"completion_tokens_details":{"reasoning_tokens":10865},"prompt_tokens_details":{"cached_tokens":3456,"created_cache_tokens":640}}}',
+]
+
+# A real non-streamed GPT-OSS reply from Blablador (2026-12-16): vLLM names the
+# field "reasoning" there.
+GPT_OSS_REPLY = {
+    "id": "chatcmpl-6d43f636-4f3b-4cc9-aa9a-e0e5a47abb7a",
+    "object": "chat.completion",
+    "created": 1797424084,
+    "model": "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025",
+    "choices": [{
+        "index": 0,
+        "message": {
+            "role": "assistant", "content": None, "refusal": None, "annotations": None,
+            "audio": None, "function_call": None,
+            "tool_calls": [{"id": "chatcmpl-tool-a5444280c46012cc", "type": "function",
+                            "function": {"name": "ls", "arguments": "{\"path\": \"/data\"}"}}],
+            "reasoning": "We need to call ls on /data.",
+        },
+        "logprobs": None, "finish_reason": "tool_calls", "stop_reason": 200012, "token_ids": None,
+    }],
+    "service_tier": None,
+    "system_fingerprint": None,
+    "usage": {"prompt_tokens": 136, "total_tokens": 173, "completion_tokens": 37, "prompt_tokens_details": None},
+    "prompt_logprobs": None,
+    "prompt_token_ids": None,
+    "kv_transfer_params": None,
+}
+
+
+def blablador_model_answering(replies: list, requests: list[dict], **overrides):
+    """A Blablador model whose server sends *replies* in order and records requests."""
+    import json
+
+    import httpx
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(json.loads(request.content))
+        reply = replies[len(requests) - 1]
+        if isinstance(reply, dict):
+            return httpx.Response(200, json=reply)
+        stream = "".join(f"data: {frame}\n\n" for frame in reply) + "data: [DONE]\n\n"
+        return httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"})
+
+    model = BlabladorModelName.DEEPSEEK_V41_FLASH_JUWELS.value
+    kwargs = providers._model_kwargs("blablador", model, 0.0, {"max_retries": 0, **overrides})
+    kwargs.pop("model_provider")
+    return providers.ReasoningChatOpenAI(
+        model=model, **kwargs, http_async_client=httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    )
+
+
+def test_only_blablador_models_send_reasoning_back(monkeypatch) -> None:
+    from langchain_openai import ChatOpenAI
+
+    monkeypatch.setattr(providers, "settings", make_settings)
+
+    blablador = providers._build("blablador", BlabladorModelName.GPT_OSS.value, 0.0, {})
+    openai = providers._build("openai", "gpt-4o-mini", 0.0, {})
+
+    assert type(blablador) is providers.ReasoningChatOpenAI
+    assert type(openai) is ChatOpenAI
+
+
+@pytest.mark.asyncio
+async def test_specialist_sends_its_streamed_reasoning_back_after_a_tool_call(monkeypatch) -> None:
+    """Without its earlier reasoning a thinking model re-thinks every step."""
+    import json
+
+    from langchain.agents import create_agent
+    from langchain.agents.structured_output import ToolStrategy
+    from langchain_core.tools import tool
+
+    from juena_core.schema.agents import SpecialistReport
+
+    monkeypatch.setattr(providers, "settings", make_settings)
+    report = json.dumps({"status": "completed", "finding": "No files; derived from knowledge."})
+    report_frames = [
+        '{"id":"c","object":"chat.completion.chunk","created":0,"model":"m","choices":[{"index":0,"delta":'
+        '{"role":"assistant","tool_calls":[{"index":0,"id":"call_2","type":"function","function":'
+        '{"name":"SpecialistReport","arguments":' + json.dumps(report) + '}}]},"finish_reason":"tool_calls"}]}',
+    ]
+    requests: list[dict] = []
+    model = blablador_model_answering([HZDR_REPLY_FRAMES, report_frames], requests, streaming=True)
+
+    @tool
+    def ls(path: str) -> str:
+        """List a directory."""
+        return "No files found"
+
+    agent = create_agent(model=model, tools=[ls], response_format=ToolStrategy(SpecialistReport))
+    result = await agent.ainvoke({"messages": [("user", "Derive the SANS intensity.")]})
+
+    assert result["structured_response"].finding == "No files; derived from knowledge."
+    earlier_turn = next(m for m in requests[1]["messages"] if m["role"] == "assistant")
+    assert earlier_turn["tool_calls"][0]["function"]["name"] == "ls"
+    assert earlier_turn["reasoning"] == "The task:"
+
+
+@pytest.mark.asyncio
+async def test_reasoning_named_reasoning_is_kept_and_sent_back(monkeypatch) -> None:
+    from langchain_core.messages import HumanMessage, ToolMessage
+
+    monkeypatch.setattr(providers, "settings", make_settings)
+    answer = {"id": "c", "object": "chat.completion", "created": 0, "model": "m",
+              "choices": [{"index": 0, "message": {"role": "assistant", "content": "Empty."},
+                           "finish_reason": "stop"}]}
+    requests: list[dict] = []
+    model = blablador_model_answering([GPT_OSS_REPLY, answer], requests)
+
+    question = HumanMessage("What is in /data?")
+    first = await model.ainvoke([question])
+    await model.ainvoke([question, first, ToolMessage("No files found", tool_call_id=first.tool_calls[0]["id"])])
+
+    assert first.additional_kwargs["reasoning_content"] == "We need to call ls on /data."
+    assert requests[1]["messages"][1]["reasoning"] == "We need to call ls on /data."
+    assert "reasoning" not in requests[0]["messages"][0]
