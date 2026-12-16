@@ -37,11 +37,13 @@ class BlabladorModelName(StrEnum):
     """Curated models served by the OpenAI-compatible Blablador endpoint."""
 
     GPT_OSS = "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025"
+    # The descriptive name, not alias-qwen3.8-flash-next: that alias also
+    # routes to a 262,144-token build, which would reject longer prompts.
     QWEN38_FLASH_NEXT_JUWELS = (
-        "90 - Qwen 3.8-Flash-Next-125B-AWQ-W4A16 on Juwels Booster - "
-        "An excellent model from September 2026"
+        "Qwen 3.8 Flash Next 125B - strong general model, ~940k context"
     )
-    DEEPSEEK_V41_FLASH_JUWELS = "15 - DeepSeek-V4.1-Flash on JUWELS Booster"
+    # An alias, which Blablador keeps when it moves to a newer DeepSeek version.
+    DEEPSEEK_V41_FLASH_JUWELS = "alias-deepseek-v41-flash-booster"
     DEEPSEEK_V41_FLASH_HZDR = "deepseek-v4.1-flash-at-hzdr"
 
 
