@@ -171,6 +171,8 @@ def langchain_to_chat_message(message: BaseMessage) -> ChatMessage:
             )
             if steering := message.additional_kwargs.get("steering"):
                 human_message.custom_data["steering"] = steering
+            if answered := message.additional_kwargs.get("answered_question"):
+                human_message.custom_data["answered_question"] = answered
             if attachments := display_attachments_from(message):
                 human_message.custom_data["attachments"] = attachments
             return human_message

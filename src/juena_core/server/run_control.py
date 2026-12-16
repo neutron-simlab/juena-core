@@ -19,10 +19,12 @@ from uuid import uuid4
 import anyio
 from langchain_core.messages import AIMessage, HumanMessage, RemoveMessage, ToolMessage
 from langgraph.graph.message import add_messages
+from langgraph.graph.state import CompiledStateGraph
+from langgraph.types import Interrupt
 
 logger = logging.getLogger(__name__)
 TERMINAL = frozenset({"completed", "paused", "cancelled", "failed"})
-__all__ = ["RunControl", "RunRegistry", "control_from"]
+__all__ = ["RunControl", "RunRegistry", "control_from", "save_answered_question"]
 
 
 @dataclass
@@ -482,10 +484,40 @@ async def _reconcile(control: RunControl) -> None:
         await control.agent.aupdate_state(control.config, values, as_node="__start__")
         await control.agent.aupdate_state(control.config, None, as_node="__end__")
     elif values:
-        await _save_delivery(control, values)
+        await _save_delivery(control.agent, control.config, values)
 
 
-async def _save_delivery(control: RunControl, updates: dict) -> None:
+async def save_answered_question(
+    agent: CompiledStateGraph, config: dict[str, Any], snapshot: Any, *, interrupt: Interrupt, answer: str
+) -> None:
+    """Keep a question and the user's answer for the transcript.
+
+    Call it before the graph resumes. ``Command(resume=..., update=...)`` would
+    save the answer only once the root graph moves on: when a specialist asks a
+    second question, a reload would not show the first one until it reports.
+
+    Args:
+        agent: The compiled graph.
+        config: The run's config, naming the thread.
+        snapshot: The paused thread's state.
+        interrupt: The question, raised by ``ask_user``.
+        answer: What the user answered.
+    """
+    messages = snapshot.values.get("messages", [])
+    receipt = HumanMessage(
+        id=f"answer:{interrupt.id}",
+        content=answer,
+        additional_kwargs={
+            "answered_question": {
+                "question": interrupt.value["question"],
+                "after_message_id": messages[-1].id if messages else None,
+            }
+        },
+    )
+    await _save_delivery(agent, config, {"answered_questions": [receipt]})
+
+
+async def _save_delivery(agent: CompiledStateGraph, config: dict[str, Any], updates: dict) -> None:
     """Amend only message channels in the quiescent root checkpoint.
 
     Graph.update_state simulates a node finishing and changes pending task IDs;
@@ -495,8 +527,8 @@ async def _save_delivery(control: RunControl, updates: dict) -> None:
     The foreground lease is still held, so no graph can execute or write here
     concurrently.
     """
-    saver = control.agent.checkpointer
-    saved = await saver.aget_tuple(control.config)
+    saver = agent.checkpointer
+    saved = await saver.aget_tuple(config)
     checkpoint = saved.checkpoint.copy()
     checkpoint["channel_values"] = saved.checkpoint["channel_values"].copy()
     checkpoint["channel_versions"] = saved.checkpoint["channel_versions"].copy()

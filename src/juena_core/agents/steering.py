@@ -16,6 +16,9 @@ class SteeringState(AgentState):
     steering_applied_ids: NotRequired[list[str]]
     # Visible in the transcript, but never input to a model or summarizer.
     unapplied_steering: Annotated[list[AnyMessage], add_messages]
+    # The same for answers to `ask_user`: the agent that asked already has the
+    # answer as its tool result, and a specialist's messages are not kept here.
+    answered_questions: Annotated[list[AnyMessage], add_messages]
 
 
 class SteeringMiddleware(AgentMiddleware[SteeringState]):

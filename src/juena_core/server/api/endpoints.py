@@ -40,7 +40,7 @@ from juena_core.filesystem.storage import WorkspaceBusy
 from juena_core.artifacts import get_artifact_store
 from juena_core.config import settings
 from juena_core.log import get_logger, log_model_failure
-from juena_core.schema.interrupts import ClarificationResumeInput
+from juena_core.schema.interrupts import CLARIFICATION_KIND, ClarificationResumeInput
 from juena_core.schema.llm_models import Provider
 from juena_core.schema.server import StreamInput, ThinkingLevel
 from juena_core.schema.upload_limits import UploadPolicy
@@ -63,13 +63,14 @@ from juena_core.server.interrupts import (
     ResumeError,
     build_resume_command,
     first_pending_interrupt,
+    get_pending_interrupt,
     interrupt_event,
 )
 from juena_core.server.streaming import events
 from juena_core.server.streaming.own_task import AgentStreamResponse
 from juena_core.server.streaming.processor import StreamEventProcessor, StreamPolicy
 from juena_core.server.streaming.run_report import RunReporter
-from juena_core.server.run_control import RunRegistry
+from juena_core.server.run_control import RunRegistry, save_answered_question
 
 logger = get_logger(__name__)
 
@@ -789,6 +790,11 @@ def build_api_router(
                 payload=payload,
                 snapshot=snapshot,
             )
+            if payload.kind == CLARIFICATION_KIND:
+                question = await get_pending_interrupt(agent, run.config, payload.interrupt_id, snapshot=snapshot)
+                await save_answered_question(
+                    agent, run.config, snapshot, interrupt=question, answer=payload.answer.strip()
+                )
             kwargs = {"input": command, "config": run.config, "context": run.context}
             if control is None:
                 yield _sse(events.thread_event(payload.thread_id))

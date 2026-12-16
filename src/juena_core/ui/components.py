@@ -453,6 +453,8 @@ def render_message(message: ChatMessage, show_system: bool = False) -> None:
 
     if message.type == "human":
         with st.chat_message("user"):
+            if answered := message.custom_data.get("answered_question"):
+                st.caption(f"Answer to: {answered['question']}")
             if content_contains_math_markup(message.content):
                 render_content(message.content)
             else:
