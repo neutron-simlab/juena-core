@@ -30,6 +30,7 @@ MAX_ARTIFACT_BYTES_PER_TURN = 64 * 1024 * 1024
 MAX_RECORD_ARTIFACTS_PER_TURN = 40
 
 DOWNLOAD_TYPES = {
+    ".agr": "application/octet-stream",
     ".csv": "text/csv",
     ".dat": "text/plain",
     ".ipynb": "application/x-ipynb+json",
@@ -308,6 +309,8 @@ class ArtifactStore:
                 raise ValueError("Generated text file contains binary data")
         elif extension == ".pdf" and not content.startswith(b"%PDF-"):
             raise ValueError("Generated PDF has an invalid header")
+        elif extension == ".agr" and not content.startswith(b"# Grace project file"):
+            raise ValueError("Generated Grace file has an invalid header")
         elif extension == ".npy" and not content.startswith(b"\x93NUMPY"):
             raise ValueError("Generated NumPy file has an invalid header")
         elif extension == ".npz" and not content.startswith(b"PK\x03\x04"):

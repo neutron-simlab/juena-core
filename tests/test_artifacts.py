@@ -223,6 +223,20 @@ def test_scientific_dat_output_is_validated_as_utf8_text(tmp_path) -> None:
         )
 
 
+def test_grace_files_may_use_the_encoding_of_grace(tmp_path) -> None:
+    store = _store(tmp_path)
+
+    def save(content: bytes):
+        return store.register_artifact(
+            user_id="user-a", thread_id="thread-a", run_id="run-1", filename="fit.agr", content=content
+        )
+
+    # JScatter writes labels such as "q / Å" in Latin-1.
+    assert save("# Grace project file\n#\n@    xaxis  label \"q / Å\"\n".encode("latin-1")).kind == "file"
+    with pytest.raises(ValueError, match="invalid header"):
+        save(b"MZ\x90\x00 a program, not a plot")
+
+
 def test_begin_turn_discards_a_stale_pending_window(tmp_path) -> None:
     """A cancelled stream never reaches the drain, so the next turn clears it."""
     store = _store(tmp_path)
