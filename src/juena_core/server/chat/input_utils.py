@@ -45,15 +45,6 @@ def _block_is_error(body: str) -> bool:
     return hits * 2 >= len(lines)
 
 
-def _compact_summary(text: str, *, max_chars: int = 500) -> str:
-    compact = " ".join(text.split())
-    if not compact:
-        return "(no typed prompt provided)"
-    if len(compact) <= max_chars:
-        return compact
-    return compact[: max_chars - 3].rstrip() + "..."
-
-
 def extract_pasted_code_context(message: str) -> PastedCodeContext | None:
     """Extract code and errors from fenced blocks in typed chat text.
 
@@ -248,7 +239,10 @@ def build_inputs_manifest(
     closing_note: str,
     uploads_prefix: str = UPLOADS_PREFIX,
 ) -> str:
-    """Build the short staged-input manifest injected into agent history.
+    """Build the staged-input manifest injected into agent history.
+
+    It carries the request in full. A supervisor cannot open the staged copy
+    of the message, and a later turn in a chat with uploads stages none.
 
     Args:
         raw_message: The text the user typed.
@@ -265,7 +259,7 @@ def build_inputs_manifest(
         The manifest the model reads in place of the typed message.
     """
 
-    summary = pasted_context.user_goal if pasted_context and pasted_context.user_goal else raw_message
+    request = pasted_context.user_goal if pasted_context and pasted_context.user_goal else raw_message
     lines: list[str] = []
     # Agents cannot read the manifest under `/inputs` once uploads live in
     # the conversation workspace; they list the folder instead.
@@ -292,7 +286,7 @@ def build_inputs_manifest(
             "Inspect `/inputs/uploads/` before answering if the user refers to uploaded material."
         )
 
-    lines.extend(["", f"User request: {_compact_summary(summary)}"])
+    lines.extend(["", f"User request: {request.strip() or '(no typed prompt provided)'}"])
 
     if has_thread_uploads and in_state:
         lines.extend(["", "Persistent files:", f"- {UPLOADS_MANIFEST_PATH}"])
