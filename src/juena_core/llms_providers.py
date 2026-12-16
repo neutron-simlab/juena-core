@@ -1,7 +1,8 @@
 """LLM construction for the supported providers.
 
 Both providers currently expose the OpenAI Chat Completions API. Blablador
-therefore uses LangChain's OpenAI provider with a custom base URL.
+therefore uses LangChain's OpenAI chat model with a custom base URL, extended
+to keep the model's reasoning between tool calls.
 """
 
 from __future__ import annotations
@@ -12,7 +13,10 @@ from typing import Any
 
 from langchain.chat_models import init_chat_model
 from langchain_core.language_models import BaseChatModel
+from langchain_core.messages import AIMessage, BaseMessage
+from langchain_core.outputs import ChatGenerationChunk, ChatResult
 from langchain_core.rate_limiters import InMemoryRateLimiter
+from langchain_openai import ChatOpenAI
 
 from juena_core.config import settings
 from juena_core.schema.llm_models import (
@@ -132,16 +136,86 @@ def same_model(first: Any, second: Any) -> bool:
     )
 
 
+class ReasoningChatOpenAI(ChatOpenAI):
+    """ChatOpenAI that keeps a thinking model's reasoning between tool calls.
+
+    Blablador's servers return the model's hidden reasoning next to its reply,
+    named ``reasoning_content`` or ``reasoning`` depending on the server.
+    ChatOpenAI follows the official OpenAI API and drops both. A thinking model
+    then sees its earlier tool calls without the thoughts that led to them and
+    starts its thinking over at every step.
+
+    This class stores the reasoning in ``additional_kwargs["reasoning_content"]``,
+    where LangChain expects it, and sends it back on earlier assistant messages
+    as ``reasoning``, the name every Blablador model reads.
+    """
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict,
+        default_chunk_class: type,
+        base_generation_info: dict | None,
+    ) -> ChatGenerationChunk | None:
+        generation = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        choices = chunk.get("choices") or chunk.get("chunk", {}).get("choices") or []
+        if generation is not None and choices:
+            _keep_reasoning(generation.message, choices[0].get("delta") or {})
+        return generation
+
+    def _create_chat_result(
+        self,
+        response: Any,
+        generation_info: dict | None = None,
+    ) -> ChatResult:
+        result = super()._create_chat_result(response, generation_info)
+        response_dict = (
+            response
+            if isinstance(response, dict)
+            else response.model_dump(
+                exclude={"choices": {"__all__": {"message": {"parsed"}}}},
+                warnings=False,
+            )
+        )
+        for generation, choice in zip(result.generations, response_dict["choices"]):
+            _keep_reasoning(generation.message, choice["message"])
+        return result
+
+    def _get_request_payload(
+        self,
+        input_: Any,
+        *,
+        stop: list[str] | None = None,
+        **kwargs: Any,
+    ) -> dict:
+        payload = super()._get_request_payload(input_, stop=stop, **kwargs)
+        messages = self._convert_input(input_).to_messages()
+        for message, sent in zip(messages, payload["messages"], strict=True):
+            if isinstance(message, AIMessage):
+                if reasoning := message.additional_kwargs.get("reasoning_content"):
+                    sent["reasoning"] = reasoning
+        return payload
+
+
+def _keep_reasoning(message: BaseMessage, fields: dict[str, Any]) -> None:
+    """Copy a server's reasoning field from *fields* onto *message*."""
+
+    if reasoning := fields.get("reasoning_content") or fields.get("reasoning"):
+        message.additional_kwargs["reasoning_content"] = reasoning
+
+
 def _build(
     provider: str,
     model: str,
     temperature: float,
     overrides: dict[str, Any],
 ) -> BaseChatModel:
-    return init_chat_model(
-        model,
-        **_model_kwargs(provider, model, temperature, overrides),
-    )
+    kwargs = _model_kwargs(provider, model, temperature, overrides)
+    if provider == Provider.BLABLADOR.value:
+        kwargs.pop("model_provider")
+        return ReasoningChatOpenAI(model=model, **kwargs)
+    return init_chat_model(model, **kwargs)
 
 
 @lru_cache(maxsize=32)
