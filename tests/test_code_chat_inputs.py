@@ -170,6 +170,36 @@ async def test_prepare_code_chat_turn_inputs_reminds_about_existing_thread_uploa
     assert "Current turn files:" not in prepared.message_override
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sent_with_file", [True, False])
+async def test_a_long_message_reaches_the_agent_whole_in_a_chat_with_files(sent_with_file: bool) -> None:
+    """The supervisor cannot open the staged copy, and a later message has none."""
+
+    class FakeAgent:
+        async def aget_state(self, config):  # noqa: ANN001
+            return SimpleNamespace(
+                values={"files": {"/inputs/uploads/old.csv": {"content": "1,2", "encoding": "utf-8"}}}
+            )
+
+    message = (
+        "Fit these windows separately:\n"
+        + "\n".join(f"{n}. [0.{n:03}, 0.{n + 1:03}] power law plus constant" for n in range(1, 20))
+        + "\n\nUse alpha = 0.94. Brief answer."
+    )
+    assert len(message) > 500
+
+    prepared = await code_chat_inputs.prepare_code_chat_turn_inputs(
+        FakeAgent(),  # type: ignore[arg-type]
+        config={},  # type: ignore[arg-type]
+        message=message,
+        attachments=[_upload("new.csv", b"3,4\n")] if sent_with_file else None,
+        closing_note=DEFAULT_CLOSING_NOTE,
+    )
+
+    assert prepared is not None
+    assert message in prepared.message_override
+
+
 @pytest.mark.parametrize(
     "message",
     [
