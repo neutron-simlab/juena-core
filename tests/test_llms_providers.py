@@ -59,7 +59,7 @@ def test_default_model_comes_from_application_settings(monkeypatch) -> None:
     monkeypatch.setattr(providers, "settings", lambda: config)
 
     assert providers.get_default_model("blablador") == (
-        "15 - DeepSeek-V4.1-Flash on JUWELS Booster"
+        "alias-deepseek-v41-flash-booster"
     )
 
 
@@ -93,8 +93,7 @@ def test_juwels_qwen_profile_reserves_output_within_served_context(monkeypatch) 
 
     kwargs = providers._model_kwargs(
         "blablador",
-        "90 - Qwen 3.8-Flash-Next-125B-AWQ-W4A16 on Juwels Booster - "
-        "An excellent model from September 2026",
+        "Qwen 3.8 Flash Next 125B - strong general model, ~940k context",
         0.0,
         {"max_tokens": 32_768},
     )
