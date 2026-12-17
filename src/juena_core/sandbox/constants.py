@@ -28,6 +28,6 @@ TERMINAL_STATUSES = ("completed", "failed", "timed_out", "cancelled")
 
 # The worker selects a bounded set of filenames from its workspace. The
 # application validates the bytes again through ArtifactStore before delivery.
-MAX_ARTIFACTS_PER_EXECUTION = 4
-MAX_FILE_ARTIFACTS_PER_EXECUTION = 8
+MAX_ARTIFACTS_PER_EXECUTION = 10
+MAX_FILE_ARTIFACTS_PER_EXECUTION = 20
 COLLECTED_EXTENSIONS = frozenset(DOWNLOAD_TYPES) | {".png"}

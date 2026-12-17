@@ -301,6 +301,8 @@ def test_worker_reports_every_kind_of_filtered_output(tmp_path, monkeypatch) -> 
     job = _job()
     output_dir = executor.workspaces.workspace_dir(job.workspace_id) / "outputs"
     monkeypatch.setattr("juena_core.filesystem.storage.MAX_FILE_ARTIFACT_BYTES", 4)
+    monkeypatch.setattr("juena_core.filesystem.storage.MAX_ARTIFACTS_PER_EXECUTION", 4)
+    monkeypatch.setattr("juena_core.filesystem.storage.MAX_FILE_ARTIFACTS_PER_EXECUTION", 8)
 
     class ArtifactContainer(_Container):
         def start(self) -> None:

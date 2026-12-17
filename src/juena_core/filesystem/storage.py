@@ -22,8 +22,8 @@ from juena_core.log import get_logger
 logger = get_logger(__name__)
 
 COLLECTED_EXTENSIONS = frozenset(DOWNLOAD_TYPES) | {".png"}
-MAX_FILE_ARTIFACTS_PER_EXECUTION = 8
-MAX_ARTIFACTS_PER_EXECUTION = 4
+MAX_FILE_ARTIFACTS_PER_EXECUTION = 20
+MAX_ARTIFACTS_PER_EXECUTION = 10
 
 __all__ = [
     "WorkspaceBusy",

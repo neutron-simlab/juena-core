@@ -25,7 +25,7 @@ from juena_core.schema.interrupts import ArtifactRef
 # Artifact limits live with the store; they are delivery policy, not execution policy.
 MAX_ARTIFACT_BYTES = 5 * 1024 * 1024
 MAX_FILE_ARTIFACT_BYTES = 10 * 1024 * 1024
-MAX_IMAGE_ARTIFACTS_PER_TURN = 8
+MAX_IMAGE_ARTIFACTS_PER_TURN = 10
 MAX_ARTIFACT_BYTES_PER_TURN = 64 * 1024 * 1024
 MAX_RECORD_ARTIFACTS_PER_TURN = 40
 
