@@ -16,6 +16,7 @@ from juena_core.server.streaming import events
 from juena_core.server.streaming.handlers import (
     extract_update_messages,
     is_subagent_namespace,
+    subagent_segment,
     token_text,
 )
 from juena_core.server.streaming.processor import StreamEventProcessor, StreamPolicy
@@ -657,6 +658,104 @@ async def test_a_real_turn_lists_each_step_and_how_it_ended() -> None:
         ("tool", "ask", "Ran task", False, False),
     ]
     assert "Traceback" not in str(payloads)
+
+
+@pytest.mark.asyncio
+async def test_each_specialist_step_names_its_specialist_and_task_call() -> None:
+    """Two specialists run in parallel; each step must say whose it is.
+
+    Driven through real deepagents, because the names come from the metadata
+    deepagents adds to a subagent's ``messages`` chunks, and a step arrives in
+    ``updates`` and ``custom`` events that carry none.
+    """
+    from deepagents.backends import StateBackend
+    from deepagents.middleware.subagents import SubAgentMiddleware
+    from langchain.agents import create_agent
+    from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+    from langchain_core.tools import tool
+    from langgraph.checkpoint.memory import InMemorySaver
+    from langgraph.config import get_stream_writer
+
+    class _Model(FakeMessagesListChatModel):
+        def bind_tools(self, tools, **kwargs):  # noqa: ANN001, ANN003
+            return self
+
+    @tool
+    def run_fit() -> str:
+        """Run the fit."""
+        get_stream_writer()({"type": "sandbox_status", "status": "failed", "label": "Out of memory"})
+        return "done"
+
+    def call(name: str, args: dict, call_id: str) -> dict:
+        return {"name": name, "args": args, "id": call_id, "type": "tool_call"}
+
+    def specialist(step: str) -> Any:
+        return create_agent(
+            model=_Model(responses=[
+                AIMessage(content="", tool_calls=[call("run_fit", {}, step)]),
+                AIMessage(content="Finished."),
+            ]),
+            tools=[run_fit],
+            name="inner-name",
+        )
+
+    supervisor = create_agent(
+        model=_Model(responses=[
+            AIMessage(content="", tool_calls=[
+                call("task", {"description": "Find papers", "subagent_type": "neutron-specialist"}, "ask-n"),
+                call("task", {"description": "Fit the curve", "subagent_type": "software-specialist"}, "ask-s"),
+            ]),
+            AIMessage(content="Both are done."),
+        ]),
+        tools=[],
+        middleware=[SubAgentMiddleware(
+            backend=StateBackend(),
+            subagents=[
+                {"name": "neutron-specialist", "description": "d", "runnable": specialist("n-step")},
+                {"name": "software-specialist", "description": "d", "runnable": specialist("s-step")},
+            ],
+        )],
+        checkpointer=InMemorySaver(),
+    )
+
+    processor = _processor(policy=StreamPolicy(custom_event_types=frozenset({"sandbox_status"})))
+    payloads = []
+    async for node_path, mode, event in supervisor.astream(
+        {"messages": [{"role": "user", "content": "hello"}]},
+        config={"configurable": {"thread_id": "t"}},
+        stream_mode=["updates", "messages", "custom"],
+        subgraphs=True,
+    ):
+        payloads += await _collect(processor, (tuple(node_path), mode, event))
+
+    def owner(payload: dict) -> tuple:
+        return payload.get("agent"), payload.get("parent_tool_call_id")
+
+    steps = {
+        (p["phase"], p["tool_call_id"]): owner(p)
+        for p in payloads
+        if p["type"] == "status" and p.get("tool_call_id")
+    }
+    assert steps == {
+        ("tool_call", "ask-n"): (None, None),
+        ("tool_call", "ask-s"): (None, None),
+        ("tool_call", "n-step"): ("neutron-specialist", "ask-n"),
+        ("tool", "n-step"): ("neutron-specialist", "ask-n"),
+        ("tool_call", "s-step"): ("software-specialist", "ask-s"),
+        ("tool", "s-step"): ("software-specialist", "ask-s"),
+        ("tool", "ask-n"): (None, None),
+        ("tool", "ask-s"): (None, None),
+    }
+    sandbox = sorted(owner(p) for p in payloads if p["type"] == "sandbox_status")
+    assert sandbox == [("neutron-specialist", "ask-n"), ("software-specialist", "ask-s")]
+
+
+def test_a_subagent_is_told_apart_by_its_first_tools_segment() -> None:
+    assert subagent_segment(("tools:abc",)) == "tools:abc"
+    assert subagent_segment(("tools:abc", "model:x")) == "tools:abc"
+    assert subagent_segment(("agent", "tools:abc", "tools:def")) == "tools:abc"
+    assert subagent_segment(()) is None
+    assert subagent_segment(None) is None
 
 
 @pytest.mark.asyncio
