@@ -12,7 +12,7 @@ dependencies = [
     # Re-validate and move them deliberately; do not widen them to "make it install".
     "langchain[openai]>=1.4,<2",
     "langgraph>=1.2,<2",
-    "deepagents>=0.7.13,<0.8",
+    "deepagents>=0.7.33,<0.8",
     "fastapi",
     # Imported directly by server/streaming/own_task.py for its shielded
     # cleanup, so declared here rather than relied on through Starlette.

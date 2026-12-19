@@ -34,6 +34,7 @@ from juena_core.server.streaming.handlers import (
     extract_interrupts,
     extract_update_messages,
     is_subagent_namespace,
+    subagent_segment,
     token_text,
 )
 from juena_core.server.streaming.tool_labels import ToolLabel, describe_tool_call
@@ -129,6 +130,12 @@ class StreamEventProcessor:
         # Tracks the last status emitted so identical ones are not repeated.
         self._last_status: tuple[str, str] | None = None
 
+        # Which specialist runs in each subagent namespace, and which of the
+        # supervisor's `task` calls started it, by `subagent_segment`. Only a
+        # subagent's `messages` chunks carry this, in their metadata; its
+        # `updates` and `custom` events are matched to it by namespace.
+        self._specialists: dict[str, dict[str, Any]] = {}
+
     def _parse_stream_event(self, stream_event: Any) -> tuple[str, Any, Any]:
         """Split a raw stream event into (stream_mode, event, node_path)."""
 
@@ -154,6 +161,41 @@ class StreamEventProcessor:
         self._last_status = key
         return events.status_event(phase, label, **extra)
 
+    def _learn_specialist(self, node_path: Any, metadata: Mapping[str, Any] | None) -> None:
+        """Remember which specialist sent a subagent's ``messages`` chunk.
+
+        deepagents puts the subagent's name in ``lc_agent_name`` and the id of
+        the ``task`` call that started it in ``lc_subagent_tool_call_id``. The
+        first chunk in a namespace decides, so a deeper agent's chunk cannot
+        relabel the specialist it runs in.
+
+        Args:
+            node_path: The chunk's namespace.
+            metadata: The chunk's metadata.
+        """
+
+        metadata = metadata or {}
+        segment = subagent_segment(node_path)
+        parent = metadata.get("lc_subagent_tool_call_id")
+        if segment and parent and segment not in self._specialists:
+            self._specialists[segment] = {
+                "agent": metadata.get("lc_agent_name"),
+                "parent_tool_call_id": parent,
+            }
+
+    def _specialist(self, node_path: Any) -> dict[str, Any]:
+        """The fields that name the specialist an event came from.
+
+        Args:
+            node_path: The event's namespace.
+
+        Returns:
+            ``agent`` and ``parent_tool_call_id``, or nothing for the
+            supervisor and for a specialist not yet known.
+        """
+
+        return self._specialists.get(subagent_segment(node_path) or "", {})
+
     async def process_event(self, stream_event: Any) -> AsyncGenerator[dict[str, Any], None]:
         """Process one stream event, yielding SSE payload dicts.
 
@@ -176,11 +218,12 @@ class StreamEventProcessor:
                     isinstance(event, dict)
                     and event.get("type") in self.policy.custom_event_types
                 ):
-                    yield event
+                    yield {**event, **self._specialist(node_path)}
                 return
 
             if stream_mode == "messages":
                 if from_subagent:
+                    self._learn_specialist(node_path, event[1])
                     # Subagent reasoning is activity, not the answer.
                     status = self._status(events.PHASE_RESEARCHING, "Consulting a specialist…")
                     if status:
@@ -205,8 +248,9 @@ class StreamEventProcessor:
                     payload = interrupt_event(interrupt)
                     self._streamed_interrupt_ids.add(interrupt.id)
                     yield payload if payload is not None else events.error_event(UNSUPPORTED_INTERRUPT)
+                specialist = self._specialist(node_path)
                 for message in extract_update_messages(event):
-                    async for payload in self._handle_message(message, from_subagent):
+                    async for payload in self._handle_message(message, from_subagent, specialist):
                         yield payload
 
         except Exception as e:
@@ -215,9 +259,19 @@ class StreamEventProcessor:
             yield events.error_event(error.message)
 
     async def _handle_message(
-        self, message: BaseMessage, from_subagent: bool
+        self, message: BaseMessage, from_subagent: bool, specialist: Mapping[str, Any]
     ) -> AsyncGenerator[dict[str, Any], None]:
-        """Convert one complete message into the events the client should see."""
+        """Convert one complete message into the events the client should see.
+
+        Args:
+            message: The message.
+            from_subagent: Whether a subagent sent it.
+            specialist: The fields naming that subagent, added to its steps;
+                empty for the supervisor.
+
+        Yields:
+            The payloads for the client.
+        """
 
         try:
             if isinstance(message, SystemMessage):
@@ -239,6 +293,7 @@ class StreamEventProcessor:
                     tool_call_id=message.tool_call_id,
                     failed=_tool_failed(message),
                     from_subagent=from_subagent,
+                    **specialist,
                 )
                 if not self.include_tool_payloads or tool_name in self.policy.silent_tools:
                     return
@@ -253,6 +308,7 @@ class StreamEventProcessor:
                         tool=call["name"],
                         tool_call_id=call.get("id"),
                         from_subagent=from_subagent,
+                        **specialist,
                     )
 
             chat_message = langchain_to_chat_message(message)

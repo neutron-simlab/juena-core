@@ -42,7 +42,10 @@ __all__ = [
 # Phases a client can render. `researching` means a subagent is working.
 # `tool_call` is sent when a model calls a tool and `tool` when the result is
 # back; both carry the call's `tool_call_id`, so a client can show one line per
-# step and mark it finished in place.
+# step and mark it finished in place. A step taken inside a specialist, and an
+# application's custom event sent from one, also carries `agent`, the
+# specialist's name, and `parent_tool_call_id`, the supervisor's `task` call
+# that started it, so a client can list each specialist's steps under that call.
 PHASE_THINKING = "thinking"
 PHASE_RESEARCHING = "researching"
 PHASE_TOOL_CALL = "tool_call"

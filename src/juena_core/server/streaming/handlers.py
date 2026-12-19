@@ -16,7 +16,13 @@ from typing import Any
 from langchain_core.messages import AIMessageChunk, BaseMessage
 from langgraph.types import Interrupt, Overwrite
 
-__all__ = ["is_subagent_namespace", "extract_update_messages", "extract_interrupts", "token_text"]
+__all__ = [
+    "is_subagent_namespace",
+    "subagent_segment",
+    "extract_update_messages",
+    "extract_interrupts",
+    "token_text",
+]
 
 # With subgraphs=True the namespace of a subagent contains a `tools:`-prefixed
 # segment, because subagents are invoked through the parent's tool node. The
@@ -39,6 +45,26 @@ def is_subagent_namespace(node_path: Any) -> bool:
     if not node_path:
         return False
     return any(str(segment).startswith(_SUBAGENT_NAMESPACE_PREFIX) for segment in node_path)
+
+
+def subagent_segment(node_path: Any) -> str | None:
+    """The namespace segment that tells one running subagent from another.
+
+    Two subagents started together run in separate tasks of the supervisor's
+    tool node, so each has its own first ``tools:`` segment. Every event from
+    inside one subagent, at any depth, shares it.
+
+    Args:
+        node_path: The event's namespace; empty for the supervisor.
+
+    Returns:
+        The first ``tools:`` segment, or None for the supervisor.
+    """
+
+    return next(
+        (str(segment) for segment in node_path or () if str(segment).startswith(_SUBAGENT_NAMESPACE_PREFIX)),
+        None,
+    )
 
 
 def extract_update_messages(event: dict[str, Any]) -> list[BaseMessage]:
