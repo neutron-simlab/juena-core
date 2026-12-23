@@ -93,7 +93,7 @@ def test_juwels_qwen_profile_reserves_output_within_served_context(monkeypatch) 
 
     kwargs = providers._model_kwargs(
         "blablador",
-        "Qwen 3.8 Flash Next 125B - strong general model, ~940k context",
+        "alias-qwen3.8-flash-next-940k",
         0.0,
         {"max_tokens": 32_768},
     )
