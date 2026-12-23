@@ -25,6 +25,8 @@ from langchain.agents.middleware import (
     ToolCallLimitMiddleware,
     ToolRetryMiddleware,
 )
+from langchain_core.exceptions import ModelError
+from openai import RateLimitError
 
 from juena_core.agents.backends import (
     FINDINGS_PREFIX,
@@ -37,6 +39,7 @@ from juena_core.agents.backends import (
 )
 from juena_core.agents.delegation import AttachUserMessageMiddleware, with_delegation_boundary
 from juena_core.agents.loop_guard import RepeatedToolCallMiddleware
+from juena_core.agents.rate_limit import SkipBlockedModelMiddleware, blocked_seconds
 from juena_core.agents.steering import SteeringMiddleware
 from juena_core.agents.thinking_level import Level, LevelBudgetMiddleware, TurnLevelMiddleware
 from juena_core.agents.specialist_outcome import (
@@ -90,6 +93,8 @@ ASK_USER_CALL_LIMIT = 3
 # They also stream, so the provider timeout bounds the gap between tokens rather
 # than a whole long answer.
 MODEL_MAX_RETRIES = 3
+# How long those retries go on (1 + 2 + 4 s); a longer block outlasts them all.
+_MODEL_RETRY_SECONDS = 7
 # Pinned because an upstream default change must not silently change policy.
 TOOL_MAX_RETRIES = 2
 
@@ -242,6 +247,15 @@ def build_specialist_backend(
     )
 
 
+def _may_pass_soon(error: Exception) -> bool:
+    """Whether asking the same model again within a few seconds may help."""
+
+    if isinstance(error, RateLimitError):
+        return blocked_seconds(error) <= _MODEL_RETRY_SECONDS
+    # LangChain's own rule for every other error.
+    return not isinstance(error, ModelError) or error.is_retryable
+
+
 def resilience_middleware(
     fallback_models: Sequence[Any],
     *,
@@ -269,7 +283,10 @@ def resilience_middleware(
         middleware.append(ModelFallbackMiddleware(*fallback_models))
     middleware.extend(
         [
-            ModelRetryMiddleware(max_retries=MODEL_MAX_RETRIES, on_failure="error"),
+            SkipBlockedModelMiddleware(),
+            ModelRetryMiddleware(
+                max_retries=MODEL_MAX_RETRIES, retry_on=_may_pass_soon, on_failure="error"
+            ),
             ToolRetryMiddleware(max_retries=TOOL_MAX_RETRIES),
         ]
     )
