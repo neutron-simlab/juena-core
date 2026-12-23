@@ -37,11 +37,10 @@ class BlabladorModelName(StrEnum):
     """Curated models served by the OpenAI-compatible Blablador endpoint."""
 
     GPT_OSS = "01 - GPT-OSS-120b - an open model released by OpenAI in August 2025"
-    # The descriptive name, not alias-qwen3.8-flash-next: that alias also
-    # routes to a 262,144-token build, which would reject longer prompts.
-    QWEN38_FLASH_NEXT_JUWELS = (
-        "Qwen 3.8 Flash Next 125B - strong general model, ~940k context"
-    )
+    # Not alias-qwen3.8-flash-next or the descriptive "Qwen 3.8 Flash Next 125B
+    # - ..." name: both reach a build with only 262,144 tokens of context, which
+    # rejects longer prompts, although /v1/models lists 940,000 for them too.
+    QWEN38_FLASH_NEXT_JUWELS = "alias-qwen3.8-flash-next-940k"
     # An alias, which Blablador keeps when it moves to a newer DeepSeek version.
     DEEPSEEK_V41_FLASH_JUWELS = "alias-deepseek-v41-flash-booster"
     DEEPSEEK_V41_FLASH_HZDR = "deepseek-v4.1-flash-at-hzdr"
@@ -50,7 +49,7 @@ class BlabladorModelName(StrEnum):
 # Context window per model, as the provider's /v1/models endpoint reports it.
 # LangChain has no profile entry for these custom identifiers.
 BLABLADOR_MAX_MODEL_LEN: dict[str, int] = {
-    # JUWELS /v1/models reports 940k, not 1M.
+    # The limit the endpoint itself states when max_tokens exceeds it.
     BlabladorModelName.QWEN38_FLASH_NEXT_JUWELS.value: 940_000,
     BlabladorModelName.GPT_OSS.value: 131_072,
     BlabladorModelName.DEEPSEEK_V41_FLASH_JUWELS.value: 1_048_576,
