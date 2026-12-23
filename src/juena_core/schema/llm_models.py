@@ -12,7 +12,6 @@ __all__ = [
     "AllModelEnum",
     "BLABLADOR_MAX_MODEL_LEN",
     "BLABLADOR_MODEL_DISPLAY_NAMES",
-    "BLABLADOR_REQUESTS_PER_SECOND",
     "get_blablador_model_display_name",
     "PROVIDER_MODELS",
     "get_models_for_provider",
@@ -63,13 +62,6 @@ BLABLADOR_MODEL_DISPLAY_NAMES: dict[str, str] = {
     BlabladorModelName.GPT_OSS.value: "GPT-OSS-120b",
     BlabladorModelName.DEEPSEEK_V41_FLASH_JUWELS.value: "DeepSeek-V4.1-Flash (JUWELS)",
     BlabladorModelName.DEEPSEEK_V41_FLASH_HZDR.value: "DeepSeek-V4.1-Flash (HZDR)",
-}
-
-# BlaBlaDor answers 429 (too many requests) after about 30 requests a minute
-# to these models (other models were unaffected), so clients pace their
-# requests below that.
-BLABLADOR_REQUESTS_PER_SECOND: dict[str, float] = {
-    BlabladorModelName.DEEPSEEK_V41_FLASH_HZDR.value: 0.45,
 }
 
 

@@ -48,14 +48,15 @@ def test_resilience_middleware_order_and_pinned_limits() -> None:
 
     assert _names(stack) == [
         "ModelFallbackMiddleware",
+        "SkipBlockedModelMiddleware",
         "ModelRetryMiddleware",
         "ToolRetryMiddleware",
         "ModelCallLimitMiddleware",
         "ToolCallLimitMiddleware",
         "ToolCallLimitMiddleware",
     ]
-    assert stack[1].max_retries == specialist_runtime.MODEL_MAX_RETRIES == 3
-    assert stack[2].max_retries == specialist_runtime.TOOL_MAX_RETRIES == 2
+    assert stack[2].max_retries == specialist_runtime.MODEL_MAX_RETRIES == 3
+    assert stack[3].max_retries == specialist_runtime.TOOL_MAX_RETRIES == 2
     assert stack[-1].tool_name == "ask_user"
 
 
@@ -88,6 +89,7 @@ def test_supervisor_stack_has_one_exact_extra_splice_point() -> None:
         "SteeringMiddleware",
         "RuntimeModelMiddleware",
         "ModelFallbackMiddleware",
+        "SkipBlockedModelMiddleware",
         "ModelRetryMiddleware",
         "ToolRetryMiddleware",
         "ModelCallLimitMiddleware",
